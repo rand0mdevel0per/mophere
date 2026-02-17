@@ -1,0 +1,12 @@
+[package]
+name = "mophere-boot"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+mophere-core = { path = "../mophere-core" }
+mophere-l0 = { path = "../mophere-l0" }
+mophere-l1 = { path = "../mophere-l1" }
+uefi = { workspace = true }
+uefi-services = { workspace = true }
+log = { workspace = true }

@@ -1,0 +1,12 @@
+[package]
+name = "mophere-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+crossbeam-queue = { version = "0.3", default-features = false, features = ["alloc"] }
+crossbeam-epoch = { version = "0.9", default-features = false, features = ["alloc"] }
+generic-array = "0.14"
+log = "0.4"

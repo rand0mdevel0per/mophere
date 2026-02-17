@@ -1,0 +1,7 @@
+/target
+*.log
+nul
+.claude/
+cloud/ghost-authority/node_modules/
+cloud/ghost-authority/.wrangler/
+cloud/ghost-authority/.dev.vars

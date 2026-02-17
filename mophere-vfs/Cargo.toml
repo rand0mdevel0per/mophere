@@ -1,0 +1,9 @@
+[package]
+name = "mophere-vfs"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+mophere-core = { path = "../mophere-core" }
+mophere-l1 = { path = "../mophere-l1" }
+spin = "0.9"

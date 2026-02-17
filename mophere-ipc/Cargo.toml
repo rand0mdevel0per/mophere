@@ -1,0 +1,8 @@
+[package]
+name = "mophere-ipc"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+mophere-core = { path = "../mophere-core" }
+crossbeam = { workspace = true }
