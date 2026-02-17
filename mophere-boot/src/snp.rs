@@ -129,7 +129,7 @@ impl UefiSnpDevice {
             // Raw EFI_SYSTEM_TABLE layout (offsets for x86_64):
             // +0x60: BootServices pointer
             let st = system_table_ptr as *const u8;
-            let bs_ptr = *(st.add(0x60) as *const *const u8);
+            let bs_ptr = core::ptr::read_unaligned(st.add(0x60) as *const *const u8);
 
             // EFI_BOOT_SERVICES.LocateProtocol is at offset 0x140
             // But we need LocateHandleBuffer at offset 0x188 to find SNP handles
@@ -142,7 +142,7 @@ impl UefiSnpDevice {
             ) -> usize;
 
             let locate_protocol: LocateProtocolFn =
-                core::mem::transmute(*(bs_ptr.add(0x140) as *const usize));
+                core::mem::transmute(core::ptr::read_unaligned(bs_ptr.add(0x140) as *const usize));
 
             let mut interface: *mut c_void = core::ptr::null_mut();
             let status = locate_protocol(

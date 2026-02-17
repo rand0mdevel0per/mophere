@@ -377,9 +377,11 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     let loopback = LoopbackProvider::new();
 
     // Initialize network: try to find UEFI SNP device
-    let snp_device = snp::UefiSnpDevice::new(
-        &system_table as *const _ as *const core::ffi::c_void
-    );
+    // SystemTable<Boot> wraps a raw *const EFI_SYSTEM_TABLE as its first field
+    let raw_st_ptr = unsafe {
+        core::ptr::read_unaligned(&system_table as *const _ as *const *const core::ffi::c_void)
+    };
+    let snp_device = snp::UefiSnpDevice::new(raw_st_ptr);
     let (net_device, tcp_stack) = if let Some(dev) = snp_device {
         let mac = dev.mac_address();
         boot_log.push(format!("[0.14] SNP: MAC={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
