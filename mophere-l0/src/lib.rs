@@ -12,6 +12,8 @@ pub mod container;
 pub mod acpi;
 pub mod system;
 pub mod tlb;
+pub mod elfloader;
+pub mod svcloader;
 
 pub use mpmc::*;
 pub use scheduler::*;

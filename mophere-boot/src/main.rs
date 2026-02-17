@@ -4,6 +4,8 @@
 extern crate alloc;
 
 mod snp;
+mod mp;
+mod hwdispatch;
 
 use uefi::prelude::*;
 use uefi::proto::console::gop::GraphicsOutput;
@@ -17,7 +19,6 @@ use mophere_l1::services::netdev::{RawNetDevice, TcpIpStack};
 use mophere_l1::vfs::VfsManager;
 use mophere_l1::mreg::{MRegistry, RegistryData};
 use mophere_l1::mpkg::Mpkg;
-use mophere_l1::mosh::Mosh;
 use mophere_l1::dman::{Dman, ServiceUnit, ServiceType, RestartPolicy};
 use mophere_l1::services::login::LoginService;
 use mophere_l1::services::privmgr::PrivManager;
@@ -423,8 +424,10 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
     dman.boot_all();
     boot_log.push(format!("[0.15] dman: {} services managed, boot sequence complete", dman.list().len()));
 
-    let mut mosh = Mosh::new(vfs, console, registry, login, container_mgr, ghost, loopback, boot_log, net_device, tcp_stack, dman);
-    mosh.run();
+    mosh_k::run(mosh_k::BootResources {
+        vfs, console, registry, login, container_mgr,
+        ghost, loopback, boot_log, net_device, tcp_stack, dman,
+    });
 
     Status::SUCCESS
 }

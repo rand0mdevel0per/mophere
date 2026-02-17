@@ -1,6 +1,8 @@
 #![no_std]
 extern crate alloc;
 
+pub mod hw;
+
 use mophere_core::types::{Pid, VAddr};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use alloc::boxed::Box;

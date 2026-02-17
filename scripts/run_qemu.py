@@ -4,21 +4,16 @@ import subprocess
 import shutil
 
 def find_qemu():
-    # 1. Check user specified path
     user_path = r"D:\qemu\qemu-system-x86_64.exe"
     if os.path.exists(user_path):
         return user_path
-
-    # 2. Check PATH
     qemu = shutil.which("qemu-system-x86_64")
     if qemu:
         return qemu
-
     print("Error: QEMU not found at D:\\qemu or in PATH")
     sys.exit(1)
 
 def find_ovmf():
-    # Check QEMU share directory for EDK2 firmware
     paths = [
         r"D:\qemu\share\edk2-x86_64-code.fd",
         r"D:\qemu\edk2-x86_64-code.fd",
@@ -32,18 +27,23 @@ def find_ovmf():
 def main():
     qemu_exe = find_qemu()
     ovmf = find_ovmf()
-    efi_file = sys.argv[1]
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-    # Create EFI partition structure: /EFI/BOOT/BOOTX64.EFI
-    build_dir = os.path.dirname(efi_file)
-    esp_dir = os.path.join(build_dir, "esp")
-    boot_dir = os.path.join(esp_dir, "EFI", "BOOT")
-
-    if os.path.exists(esp_dir):
-        shutil.rmtree(esp_dir)
-    os.makedirs(boot_dir)
-
-    shutil.copy(efi_file, os.path.join(boot_dir, "BOOTX64.EFI"))
+    # Use pre-built ESP from mkimage.py if available, else fall back to arg
+    esp_dir = os.path.join(root, "target", "esp")
+    if not os.path.isdir(esp_dir):
+        if len(sys.argv) < 2:
+            print("Error: No ESP dir found. Run build.py first, or pass .efi path.")
+            sys.exit(1)
+        # Legacy mode: build ESP from .efi argument
+        efi_file = sys.argv[1]
+        build_dir = os.path.dirname(efi_file)
+        esp_dir = os.path.join(build_dir, "esp")
+        boot_dir = os.path.join(esp_dir, "EFI", "BOOT")
+        if os.path.exists(esp_dir):
+            shutil.rmtree(esp_dir)
+        os.makedirs(boot_dir)
+        shutil.copy(efi_file, os.path.join(boot_dir, "BOOTX64.EFI"))
 
     cmd = [
         qemu_exe,
@@ -51,9 +51,9 @@ def main():
         "-vga", "std",
         "-machine", "q35,accel=tcg",
         "-m", "256M",
+        "-smp", "4",
         "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf}",
         "-drive", f"format=raw,file=fat:rw:{esp_dir}",
-        # VirtIO-net with user-mode networking (OVMF provides SNP driver)
         "-netdev", "user,id=net0",
         "-device", "virtio-net-pci,netdev=net0",
         "-serial", "stdio",

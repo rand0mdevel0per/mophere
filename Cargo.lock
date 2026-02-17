@@ -322,8 +322,10 @@ version = "0.1.0"
 dependencies = [
  "log",
  "mophere-core",
+ "mophere-ipc",
  "mophere-l0",
  "mophere-l1",
+ "mosh-k",
  "uefi",
  "uefi-services",
 ]
@@ -375,12 +377,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "mophere-sdk"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "crossbeam-queue",
+ "mophere-core",
+ "mophere-ipc",
+ "mophere-l0",
+]
+
+[[package]]
 name = "mophere-vfs"
 version = "0.1.0"
 dependencies = [
  "mophere-core",
  "mophere-l1",
  "spin",
+]
+
+[[package]]
+name = "mosh-k"
+version = "0.1.0"
+dependencies = [
+ "mophere-core",
+ "mophere-l0",
+ "mophere-l1",
+ "mophere-sdk",
 ]
 
 [[package]]

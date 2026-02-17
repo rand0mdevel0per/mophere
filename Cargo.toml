@@ -6,6 +6,8 @@ members = [
     "mophere-ipc",
     "mophere-vfs",
     "mophere-boot",
+    "mophere-sdk",
+    "services/mosh",
 ]
 resolver = "2"
 

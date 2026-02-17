@@ -1,0 +1,14 @@
+[package]
+name = "mosh-k"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "mosh_k"
+path = "src/lib.rs"
+
+[dependencies]
+mophere-sdk = { path = "../../mophere-sdk" }
+mophere-core = { path = "../../mophere-core" }
+mophere-l0 = { path = "../../mophere-l0" }
+mophere-l1 = { path = "../../mophere-l1" }

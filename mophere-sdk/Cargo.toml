@@ -1,0 +1,11 @@
+[package]
+name = "mophere-sdk"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+mophere-core = { path = "../mophere-core" }
+mophere-ipc = { path = "../mophere-ipc" }
+mophere-l0 = { path = "../mophere-l0" }
+blake3 = { version = "1.5", default-features = false }
+crossbeam-queue = { version = "0.3", default-features = false, features = ["alloc"] }
