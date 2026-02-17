@@ -846,7 +846,7 @@ impl Mosh {
         }
     }
 
-    fn cmd_mpkg(&self, args: &[&str]) {
+    fn cmd_mpkg(&mut self, args: &[&str]) {
         if args.is_empty() {
             self.tty.write_line("mpkg: missing operation");
             self.tty.write_line("  -S <pkg>  Install    -R <pkg>  Remove");
@@ -860,7 +860,11 @@ impl Mosh {
             "-S" => {
                 if let Some(&pkg) = args.get(1) {
                     match Mpkg::install(&self.vfs, &self.registry, pkg) {
-                        Ok(()) => self.tty.write_line(&format!("installed: {}", pkg)),
+                        Ok(()) => self.tty.write_line(&format!("\x1b[1;32m::\x1b[0m installed: {}", pkg)),
+                        Err(crate::mpkg::MpkgError::NotFound) => {
+                            // Try fetching from cloud repo
+                            self.mpkg_install_remote(pkg);
+                        }
                         Err(e) => self.tty.write_line(&format!("mpkg: {:?}", e)),
                     }
                 } else {
@@ -950,8 +954,21 @@ impl Mosh {
                 }
                 _ => self.tty.write_line("mpkg --snapshot: create|list|restore <id>"),
             },
+            "-Sy" => {
+                self.tty.write_line("\x1b[1;34m::\x1b[0m Synchronizing package databases...");
+                let count = self.mpkg_sync_repo();
+                if count > 0 {
+                    self.tty.write_line(&format!("   synced {} packages from cloud repo", count));
+                } else {
+                    self.tty.write_line("   (no network or sync failed — using local database)");
+                }
+            }
             "-Syu" => {
-                self.tty.write_line(":: Synchronizing package databases...");
+                self.tty.write_line("\x1b[1;34m::\x1b[0m Synchronizing package databases...");
+                let synced = self.mpkg_sync_repo();
+                if synced > 0 {
+                    self.tty.write_line(&format!("   synced {} packages from cloud repo", synced));
+                }
                 let installed = Mpkg::list_installed(&self.registry);
                 self.tty.write_line(&format!("   {} packages installed", installed.len()));
                 let upgrades = Mpkg::check_upgrades(&self.registry);
@@ -967,6 +984,105 @@ impl Mosh {
             }
             _ => self.tty.write_line(&format!("mpkg: unknown operation: {}", args[0])),
         }
+    }
+
+    /// Fetch a package from the cloud repo and install it
+    fn mpkg_install_remote(&mut self, name: &str) {
+        // Extract config before mutable borrows
+        let repo_ip = self.get_repo_ip();
+        let repo_port = self.get_repo_port();
+        let repo_host = self.get_repo_host();
+        let path = format!("/api/v1/packages/{}", name);
+
+        let (dev, stack) = match (&mut self.net_device, &mut self.tcp_stack) {
+            (Some(d), Some(s)) => (d, s),
+            _ => {
+                self.tty.write_line(&format!("\x1b[31merror:\x1b[0m target not found: {}", name));
+                self.tty.write_line("  (no network device — cannot fetch from cloud repo)");
+                return;
+            }
+        };
+
+        if !stack.is_configured() {
+            self.tty.write_line(&format!("\x1b[31merror:\x1b[0m target not found: {}", name));
+            self.tty.write_line("  (network not configured — run dhcp first)");
+            return;
+        }
+        self.tty.write_line(&format!("\x1b[1;34m::\x1b[0m fetching {} from cloud repo...", name));
+
+        match stack.http_get(dev.as_mut(), repo_ip, repo_port, &path, &repo_host) {
+            Ok((200, body)) => {
+                if let Ok(json) = core::str::from_utf8(&body) {
+                    match Mpkg::install_from_remote(&self.vfs, &self.registry, json) {
+                        Ok(info) => {
+                            self.tty.write_line(&format!("\x1b[1;32m::\x1b[0m installed: {}", info));
+                        }
+                        Err(e) => self.tty.write_line(&format!("mpkg: install failed: {:?}", e)),
+                    }
+                } else {
+                    self.tty.write_line("mpkg: invalid response encoding");
+                }
+            }
+            Ok((404, _)) => {
+                self.tty.write_line(&format!("\x1b[31merror:\x1b[0m target not found: {}", name));
+            }
+            Ok((status, _)) => {
+                self.tty.write_line(&format!("mpkg: cloud repo returned HTTP {}", status));
+            }
+            Err(e) => {
+                self.tty.write_line(&format!("mpkg: network error: {}", e));
+            }
+        }
+    }
+
+    /// Sync package database from cloud repo
+    fn mpkg_sync_repo(&mut self) -> usize {
+        let repo_ip = self.get_repo_ip();
+        let repo_port = self.get_repo_port();
+        let repo_host = self.get_repo_host();
+
+        let (dev, stack) = match (&mut self.net_device, &mut self.tcp_stack) {
+            (Some(d), Some(s)) => (d, s),
+            _ => return 0,
+        };
+        if !stack.is_configured() { return 0; }
+
+        match stack.http_get(dev.as_mut(), repo_ip, repo_port, "/api/v1/packages", &repo_host) {
+            Ok((200, body)) => {
+                if let Ok(json) = core::str::from_utf8(&body) {
+                    Mpkg::sync_repo(&self.registry, json)
+                } else { 0 }
+            }
+            _ => 0,
+        }
+    }
+
+    fn get_repo_ip(&self) -> [u8; 4] {
+        // Check mreg for configured repo IP, default to QEMU host (10.0.2.2)
+        if let Ok(RegistryData::String(s)) = self.registry.get(b"/config/repo/ip") {
+            let parts: Vec<&str> = s.split('.').collect();
+            if parts.len() == 4 {
+                if let (Ok(a), Ok(b), Ok(c), Ok(d)) = (
+                    parts[0].parse::<u8>(), parts[1].parse::<u8>(),
+                    parts[2].parse::<u8>(), parts[3].parse::<u8>(),
+                ) {
+                    return [a, b, c, d];
+                }
+            }
+        }
+        [10, 0, 2, 2] // QEMU user-mode networking host
+    }
+
+    fn get_repo_port(&self) -> u16 {
+        if let Ok(RegistryData::String(s)) = self.registry.get(b"/config/repo/port") {
+            s.parse().unwrap_or(8787)
+        } else { 8787 }
+    }
+
+    fn get_repo_host(&self) -> String {
+        if let Ok(RegistryData::String(s)) = self.registry.get(b"/config/repo/host") {
+            s
+        } else { String::from("ghost.mophere.dev") }
     }
 
     fn cmd_id(&self) {

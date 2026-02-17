@@ -212,6 +212,93 @@ impl Mpkg {
         }
     }
 
+    /// Register a package from cloud JSON response and install it.
+    /// JSON format: {"name":"...","version":"...","description":"...","category":"...","files":"[...]","dependencies":"[...]","size_bytes":N}
+    pub fn install_from_remote(vfs: &VfsManager, registry: &MRegistry, json: &str) -> Result<String, MpkgError> {
+        let name = json_extract_str(json, "name").ok_or(MpkgError::NotFound)?;
+        let version = json_extract_str(json, "version").unwrap_or_else(|| String::from("0.0.0"));
+        let description = json_extract_str(json, "description").unwrap_or_default();
+        let category = json_extract_str(json, "category").unwrap_or_else(|| String::from("system"));
+        let files_raw = json_extract_str(json, "files").unwrap_or_else(|| String::from("[]"));
+        let deps_raw = json_extract_str(json, "dependencies").unwrap_or_else(|| String::from("[]"));
+
+        // Check not already installed
+        let installed_key = format!("/packages/{}/installed", name);
+        if registry.get(installed_key.as_bytes()).is_ok() {
+            return Err(MpkgError::AlreadyInstalled);
+        }
+
+        // Register package metadata in mreg
+        let name_key = format!("/packages/{}/name", name);
+        let version_key = format!("/packages/{}/version", name);
+        let desc_key = format!("/packages/{}/description", name);
+        let cat_key = format!("/packages/{}/category", name);
+
+        registry.set(name_key.as_bytes(), RegistryData::String(name.clone()), 0);
+        registry.set(version_key.as_bytes(), RegistryData::String(version.clone()), 0);
+        registry.set(desc_key.as_bytes(), RegistryData::String(description), 0);
+        registry.set(cat_key.as_bytes(), RegistryData::String(category), 0);
+
+        // Parse files list and create stubs
+        let files = parse_json_string_array(&files_raw);
+        for file_path in &files {
+            let content = format!("# {} ({})\n", name, version);
+            let _ = vfs.write_file(file_path, content.as_bytes());
+        }
+        // If no files listed, create default /bin stub
+        if files.is_empty() {
+            let bin_path = format!("/bin/{}", name);
+            let content = format!("# {} stub\n", name);
+            let _ = vfs.write_file(&bin_path, content.as_bytes());
+        }
+
+        // Mark as installed
+        registry.set(installed_key.as_bytes(), RegistryData::Bool(true), 0);
+
+        // Store dependency info
+        let deps = parse_json_string_array(&deps_raw);
+        if !deps.is_empty() {
+            let deps_key = format!("/packages/{}/deps", name);
+            registry.set(deps_key.as_bytes(), RegistryData::String(deps_raw), 0);
+        }
+
+        Ok(format!("{} {}", name, version))
+    }
+
+    /// Sync available packages from cloud JSON array into registry (without installing).
+    /// Used by `mpkg -Sy` to refresh the package database.
+    pub fn sync_repo(registry: &MRegistry, json_array: &str) -> usize {
+        // Parse JSON array of package objects
+        let mut count = 0usize;
+        let mut pos = 0;
+        while let Some(start) = json_array[pos..].find('{') {
+            let abs_start = pos + start;
+            if let Some(end) = json_array[abs_start..].find('}') {
+                let obj = &json_array[abs_start..abs_start + end + 1];
+                if let Some(name) = json_extract_str(obj, "name") {
+                    let version = json_extract_str(obj, "version").unwrap_or_else(|| String::from("0.0.0"));
+                    let desc = json_extract_str(obj, "description").unwrap_or_default();
+                    let cat = json_extract_str(obj, "category").unwrap_or_else(|| String::from("system"));
+
+                    let name_key = format!("/packages/{}/name", name);
+                    let ver_key = format!("/packages/{}/version", name);
+                    let desc_key = format!("/packages/{}/description", name);
+                    let cat_key = format!("/packages/{}/category", name);
+
+                    registry.set(name_key.as_bytes(), RegistryData::String(name), 0);
+                    registry.set(ver_key.as_bytes(), RegistryData::String(version), 0);
+                    registry.set(desc_key.as_bytes(), RegistryData::String(desc), 0);
+                    registry.set(cat_key.as_bytes(), RegistryData::String(cat), 0);
+                    count += 1;
+                }
+                pos = abs_start + end + 1;
+            } else {
+                break;
+            }
+        }
+        count
+    }
+
     /// Check for upgradable packages (compares installed vs available)
     pub fn check_upgrades(_registry: &MRegistry) -> Vec<(String, String, String)> {
         // In a real system this would compare against the cloud repo.
@@ -224,4 +311,70 @@ impl Mpkg {
         let upgrades = Self::check_upgrades(registry);
         upgrades.len()
     }
+}
+
+// ── Minimal JSON helpers (no_std, no serde) ─────────────────────────
+
+/// Extract a string value for a given key from a JSON object string.
+/// Handles: `"key":"value"` and `"key": "value"`
+fn json_extract_str(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", key);
+    let start = json.find(&needle)?;
+    let after_key = start + needle.len();
+    // Skip optional whitespace and colon
+    let rest = json[after_key..].trim_start();
+    let rest = rest.strip_prefix(':')?;
+    let rest = rest.trim_start();
+
+    if rest.starts_with('"') {
+        // String value
+        let inner = &rest[1..];
+        let end = inner.find('"')?;
+        Some(String::from(&inner[..end]))
+    } else if rest.starts_with('[') {
+        // Array value — return raw JSON array as string
+        let mut depth = 0i32;
+        for (i, ch) in rest.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(String::from(&rest[..i + 1]));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    } else {
+        // Number or other — read until comma or }
+        let end = rest.find(|c: char| c == ',' || c == '}').unwrap_or(rest.len());
+        Some(String::from(rest[..end].trim()))
+    }
+}
+
+/// Parse a JSON string array like `["a","b","c"]` into Vec<String>
+fn parse_json_string_array(json: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let trimmed = json.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return result;
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let mut pos = 0;
+    while pos < inner.len() {
+        if let Some(start) = inner[pos..].find('"') {
+            let abs_start = pos + start + 1;
+            if let Some(end) = inner[abs_start..].find('"') {
+                result.push(String::from(&inner[abs_start..abs_start + end]));
+                pos = abs_start + end + 1;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    result
 }

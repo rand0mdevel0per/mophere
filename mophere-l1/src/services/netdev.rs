@@ -10,9 +10,10 @@ use alloc::format;
 use smoltcp::iface::{Config, Interface, SocketSet, SocketHandle};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp::{self, Socket as TcpSocket};
+use smoltcp::socket::udp::{self, Socket as UdpSocket};
 use smoltcp::socket::dhcpv4::{self, Socket as Dhcpv4Socket};
 use smoltcp::time::Instant;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr, Ipv4Address, Ipv4Cidr};
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr};
 
 /// Raw network device trait — implemented by platform (UEFI SNP, virtio, etc.)
 pub trait RawNetDevice {
@@ -340,6 +341,80 @@ impl TcpIpStack {
         }
     }
 
+    /// Resolve a hostname to an IPv4 address via DNS (UDP query to DHCP-provided DNS server).
+    /// Returns Ok([a,b,c,d]) on success.
+    pub fn dns_resolve(&mut self, dev: &mut dyn RawNetDevice, hostname: &str) -> Result<[u8; 4], String> {
+        let dns_server = self.dns.ok_or_else(|| String::from("no DNS server configured"))?;
+
+        let config = Config::new(HardwareAddress::Ethernet(self.mac));
+        let mut smol_dev = SmolDevice { inner: dev };
+        let mut iface = Interface::new(config, &mut smol_dev, self.now());
+        if let Some(cidr) = self.ip_addr {
+            iface.update_ip_addrs(|addrs| { let _ = addrs.push(IpCidr::Ipv4(cidr)); });
+        }
+        if let Some(gw) = self.gateway {
+            iface.routes_mut().add_default_ipv4_route(gw).ok();
+        }
+
+        // Build DNS A-record query packet
+        let query = build_dns_query(hostname, 0xABCD);
+
+        // Create UDP socket
+        let udp_rx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0u8; 2048]);
+        let udp_tx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0u8; 2048]);
+        let udp_socket = UdpSocket::new(udp_rx, udp_tx);
+        let udp_handle = self.sockets.add(udp_socket);
+
+        // Bind to ephemeral port
+        {
+            let sock = self.sockets.get_mut::<UdpSocket>(udp_handle);
+            sock.bind(IpEndpoint::new(smoltcp::wire::IpAddress::Ipv4(Ipv4Address::UNSPECIFIED), 53053))
+                .map_err(|_| String::from("UDP bind failed"))?;
+        }
+
+        // Send query
+        {
+            let sock = self.sockets.get_mut::<UdpSocket>(udp_handle);
+            let endpoint = IpEndpoint::new(smoltcp::wire::IpAddress::Ipv4(dns_server), 53);
+            sock.send_slice(&query, endpoint)
+                .map_err(|_| String::from("DNS send failed"))?;
+        }
+
+        // Poll for response
+        let mut response_buf = [0u8; 512];
+        for _ in 0..200 {
+            self.tick_ms += 10;
+            let mut smol_dev = SmolDevice { inner: dev };
+            iface.poll(self.now(), &mut smol_dev, &mut self.sockets);
+
+            let sock = self.sockets.get_mut::<UdpSocket>(udp_handle);
+            if sock.can_recv() {
+                if let Ok((size, _endpoint)) = sock.recv_slice(&mut response_buf) {
+                    // Parse DNS response for A record
+                    if let Some(ip) = parse_dns_response(&response_buf[..size]) {
+                        self.sockets.remove(udp_handle);
+                        return Ok(ip);
+                    }
+                }
+            }
+        }
+
+        self.sockets.remove(udp_handle);
+        Err(String::from("DNS resolution timeout"))
+    }
+
+    /// Resolve hostname: check /etc/hosts style map first, then DNS
+    pub fn resolve_host(&mut self, dev: &mut dyn RawNetDevice, hostname: &str, hosts: &[(& str, [u8; 4])]) -> Result<[u8; 4], String> {
+        // Check static hosts first
+        for &(name, ip) in hosts {
+            if name == hostname {
+                return Ok(ip);
+            }
+        }
+        // Try DNS
+        self.dns_resolve(dev, hostname)
+    }
+
     /// Perform an HTTP GET request. Returns (status_code, body).
     pub fn http_get(&mut self, dev: &mut dyn RawNetDevice, ip: [u8; 4], port: u16, path: &str, host: &str) -> Result<(u16, Vec<u8>), String> {
         let idx = self.tcp_connect(dev, ip, port)?;
@@ -396,4 +471,81 @@ fn parse_http_response(data: &[u8]) -> Result<(u16, Vec<u8>), String> {
 
     let body = data[header_end + 4..].to_vec();
     Ok((status_code, body))
+}
+
+/// Build a minimal DNS A-record query packet
+fn build_dns_query(hostname: &str, txid: u16) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(64);
+    // Header: ID, flags (standard query, recursion desired), QDCOUNT=1
+    pkt.extend_from_slice(&txid.to_be_bytes());
+    pkt.extend_from_slice(&[0x01, 0x00]); // flags: RD=1
+    pkt.extend_from_slice(&[0x00, 0x01]); // QDCOUNT=1
+    pkt.extend_from_slice(&[0x00, 0x00]); // ANCOUNT=0
+    pkt.extend_from_slice(&[0x00, 0x00]); // NSCOUNT=0
+    pkt.extend_from_slice(&[0x00, 0x00]); // ARCOUNT=0
+
+    // QNAME: encode hostname as DNS labels
+    for label in hostname.split('.') {
+        let len = label.len().min(63) as u8;
+        pkt.push(len);
+        pkt.extend_from_slice(&label.as_bytes()[..len as usize]);
+    }
+    pkt.push(0); // root label
+
+    // QTYPE=A (1), QCLASS=IN (1)
+    pkt.extend_from_slice(&[0x00, 0x01]);
+    pkt.extend_from_slice(&[0x00, 0x01]);
+    pkt
+}
+
+/// Parse a DNS response and extract the first A record (IPv4 address)
+fn parse_dns_response(data: &[u8]) -> Option<[u8; 4]> {
+    if data.len() < 12 { return None; }
+
+    // Check response flag
+    if data[2] & 0x80 == 0 { return None; } // not a response
+    // Check RCODE (lower 4 bits of byte 3)
+    if data[3] & 0x0F != 0 { return None; } // error
+
+    let ancount = u16::from_be_bytes([data[4], data[5]]);
+    if ancount == 0 { return None; }
+
+    // Skip question section
+    let mut pos = 12;
+    // Skip QNAME
+    while pos < data.len() {
+        let len = data[pos] as usize;
+        if len == 0 { pos += 1; break; }
+        if len >= 0xC0 { pos += 2; break; } // compression pointer
+        pos += 1 + len;
+    }
+    pos += 4; // skip QTYPE + QCLASS
+
+    // Parse answer records
+    for _ in 0..ancount {
+        if pos + 12 > data.len() { break; }
+
+        // Skip NAME (may be compressed)
+        if data[pos] & 0xC0 == 0xC0 {
+            pos += 2; // compression pointer
+        } else {
+            while pos < data.len() {
+                let len = data[pos] as usize;
+                if len == 0 { pos += 1; break; }
+                pos += 1 + len;
+            }
+        }
+
+        if pos + 10 > data.len() { break; }
+        let rtype = u16::from_be_bytes([data[pos], data[pos + 1]]);
+        let rdlength = u16::from_be_bytes([data[pos + 8], data[pos + 9]]) as usize;
+        pos += 10;
+
+        if rtype == 1 && rdlength == 4 && pos + 4 <= data.len() {
+            // A record
+            return Some([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+        }
+        pos += rdlength;
+    }
+    None
 }
