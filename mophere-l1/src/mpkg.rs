@@ -156,27 +156,72 @@ impl Mpkg {
 
     /// Seed base packages into the registry
     pub fn seed_base_packages(registry: &MRegistry) {
-        let packages: &[(&str, &str, &str)] = &[
-            ("mophere-core", "0.1.0", "Core OS libraries"),
-            ("mosh", "0.1.0", "Mophere shell"),
-            ("fsdriver", "0.1.0", "Filesystem aggregator service"),
-            ("ramfs", "0.1.0", "In-memory filesystem provider"),
-            ("tty", "0.1.0", "Console I/O service"),
-            ("mpkg", "0.1.0", "Package manager"),
-            ("phered", "0.1.0", "Service registry"),
-            ("mreg", "0.1.0", "M-Registry configuration store"),
+        // (name, version, description, category)
+        let packages: &[(&str, &str, &str, &str)] = &[
+            // L0 — Kernel subsystems
+            ("mophere-l0",      "0.1.0", "Kernel core (scheduler, MPMC, memory)",  "kernel"),
+            ("scheduler",       "0.1.0", "Process scheduler",                       "kernel"),
+            ("mpmc",            "0.1.0", "Multi-producer multi-consumer IPC router", "kernel"),
+            ("iommu",           "0.1.0", "IOMMU memory protection",                 "kernel"),
+            ("numa",            "0.1.0", "NUMA-aware scheduler",                    "kernel"),
+            ("watchdog",        "0.1.0", "Hardware watchdog system",                "kernel"),
+            ("container-rt",    "0.1.0", "Container runtime (L0 segments)",         "kernel"),
+            ("acpi",            "0.1.0", "ACPI power management",                   "kernel"),
+            ("security-shim",   "0.1.0", "Security verification shim",             "kernel"),
+            // L1 — Core services
+            ("mophere-l1",      "0.1.0", "Service mesh framework",                 "system"),
+            ("ioutils",         "0.1.0", "Framebuffer console + keyboard I/O",     "system"),
+            ("fsdriver",        "0.1.0", "Filesystem aggregator service",           "system"),
+            ("ramfs",           "0.1.0", "In-memory filesystem provider",           "system"),
+            ("vfs",             "0.1.0", "Virtual filesystem manager",              "system"),
+            ("phered",          "0.1.0", "Service registry + capability manager",   "system"),
+            ("mreg",            "0.1.0", "M-Registry configuration store",          "system"),
+            ("mosh",            "0.1.0", "Mophere interactive shell",               "system"),
+            ("mpkg",            "0.1.0", "Package manager",                         "system"),
+            ("dman",            "0.1.0", "Service manager (systemd-like)",          "system"),
+            ("login",           "0.1.0", "Login service + session management",      "system"),
+            ("privmgr",         "0.1.0", "Privilege manager (su/sudo/passwd)",      "system"),
+            // L1 — Network + security
+            ("ghost",           "0.1.0", "Certificate revocation sync client",      "security"),
+            ("tofu",            "0.1.0", "Trust-on-first-use certificate cache",    "security"),
+            ("netstack",        "0.1.0", "TCP/IP network stack (smoltcp)",          "network"),
+            ("loopback",        "0.1.0", "Loopback network provider",              "network"),
+            ("snp",             "0.1.0", "UEFI SNP network device driver",         "network"),
+            // L1 — Containers + compat
+            ("cinitd",          "0.1.0", "Container init daemon (OCI runtime)",     "container"),
+            ("podctl",          "0.1.0", "Container management CLI",                "container"),
+            ("rump-compat",     "0.1.0", "NetBSD Rump Kernel compat layer",        "compat"),
+            ("dde-compat",      "0.1.0", "Linux DDE compat layer",                 "compat"),
+            // Utilities
+            ("mophere-core",    "0.1.0", "Core type definitions + constants",      "lib"),
+            ("mophere-vfs",     "0.1.0", "VFS permission + inode layer",           "lib"),
         ];
 
-        for &(name, version, desc) in packages {
+        for &(name, version, desc, category) in packages {
             let name_key = format!("/packages/{}/name", name);
             let version_key = format!("/packages/{}/version", name);
             let desc_key = format!("/packages/{}/description", name);
+            let cat_key = format!("/packages/{}/category", name);
             let installed_key = format!("/packages/{}/installed", name);
 
             registry.set(name_key.as_bytes(), RegistryData::String(name.to_string()), 0);
             registry.set(version_key.as_bytes(), RegistryData::String(version.to_string()), 0);
             registry.set(desc_key.as_bytes(), RegistryData::String(desc.to_string()), 0);
+            registry.set(cat_key.as_bytes(), RegistryData::String(category.to_string()), 0);
             registry.set(installed_key.as_bytes(), RegistryData::Bool(true), 0);
         }
+    }
+
+    /// Check for upgradable packages (compares installed vs available)
+    pub fn check_upgrades(_registry: &MRegistry) -> Vec<(String, String, String)> {
+        // In a real system this would compare against the cloud repo.
+        // For now, return empty (all packages are at latest version).
+        Vec::new()
+    }
+
+    /// Simulate system upgrade (mpkg -Syu)
+    pub fn upgrade_all(registry: &MRegistry) -> usize {
+        let upgrades = Self::check_upgrades(registry);
+        upgrades.len()
     }
 }

@@ -122,4 +122,91 @@ app.get('/api/admin/audit', requireAdmin, async (c) => {
   return c.json(results);
 });
 
+// ── Package Repository (Public) ───────────────────────────────────────
+
+// List all packages
+app.get('/api/v1/packages', async (c) => {
+  const { results } = await c.env.DB.prepare(
+    'SELECT name, version, description, category, signature, dependencies, size_bytes, published_at FROM packages ORDER BY name ASC'
+  ).all();
+  return c.json(results);
+});
+
+// Search packages by keyword
+app.get('/api/v1/packages/search/:keyword', async (c) => {
+  const keyword = `%${c.req.param('keyword')}%`;
+  const { results } = await c.env.DB.prepare(
+    'SELECT name, version, description, category, signature, dependencies, size_bytes FROM packages WHERE name LIKE ? OR description LIKE ? ORDER BY name ASC'
+  ).bind(keyword, keyword).all();
+  return c.json(results);
+});
+
+// Get single package info
+app.get('/api/v1/packages/:name', async (c) => {
+  const name = c.req.param('name');
+  const row = await c.env.DB.prepare(
+    'SELECT name, version, description, category, signature, dependencies, files, size_bytes, published_at, publisher FROM packages WHERE name = ?'
+  ).bind(name).first();
+
+  if (!row) {
+    return c.json({ error: 'package not found' }, 404);
+  }
+  return c.json(row);
+});
+
+// ── Package Repository (Admin) ────────────────────────────────────────
+
+// Publish or update a package
+app.post('/api/admin/packages', requireAdmin, async (c) => {
+  const body = await c.req.json<{
+    name: string;
+    version: string;
+    description: string;
+    category?: string;
+    signature?: string;
+    dependencies?: string[];
+    files?: string[];
+    size_bytes?: number;
+  }>();
+
+  if (!body.name || !body.version || !body.description) {
+    return c.json({ error: 'name, version, and description are required' }, 400);
+  }
+
+  const now = new Date().toISOString();
+  const admin = c.req.header('X-Admin-Id') || 'mophere';
+
+  await c.env.DB.prepare(
+    'INSERT OR REPLACE INTO packages (name, version, description, category, signature, dependencies, files, size_bytes, published_at, publisher) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+  ).bind(
+    body.name,
+    body.version,
+    body.description,
+    body.category || 'system',
+    body.signature || 'S1',
+    JSON.stringify(body.dependencies || []),
+    JSON.stringify(body.files || []),
+    body.size_bytes || 0,
+    now,
+    admin
+  ).run();
+
+  return c.json({ status: 'published', name: body.name, version: body.version }, 201);
+});
+
+// Remove a package
+app.delete('/api/admin/packages/:name', requireAdmin, async (c) => {
+  const name = c.req.param('name');
+  const existing = await c.env.DB.prepare(
+    'SELECT name FROM packages WHERE name = ?'
+  ).bind(name).first();
+
+  if (!existing) {
+    return c.json({ error: 'package not found' }, 404);
+  }
+
+  await c.env.DB.prepare('DELETE FROM packages WHERE name = ?').bind(name).run();
+  return c.json({ status: 'removed', name });
+});
+
 export default app;

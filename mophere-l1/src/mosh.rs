@@ -17,6 +17,7 @@ use crate::compat::rump::seed_rump_drivers;
 use crate::compat::dde::seed_dde_drivers;
 use crate::providers::loopback_net::LoopbackProvider;
 use crate::services::netstack::Protocol;
+use crate::dman::{Dman, ServiceState, RestartPolicy};
 use mophere_core::types::{CallerCred, Pid, Uid, Gid, UID_ROOT, GID_ROOT, GID_WHEEL};
 use mophere_l0::container::{ContainerManager, ContainerId, ContainerState};
 use alloc::boxed::Box;
@@ -89,6 +90,8 @@ pub struct Mosh {
     net_device: Option<Box<dyn RawNetDevice>>,
     /// TCP/IP stack (smoltcp-based)
     tcp_stack: Option<TcpIpStack>,
+    /// Service manager (dman)
+    dman: Dman,
 }
 
 impl Mosh {
@@ -103,6 +106,7 @@ impl Mosh {
         boot_log: Vec<String>,
         net_device: Option<Box<dyn RawNetDevice>>,
         tcp_stack: Option<TcpIpStack>,
+        dman: Dman,
     ) -> Self {
         let mut sessions = Vec::with_capacity(NUM_TTYS);
         for _ in 0..NUM_TTYS {
@@ -140,6 +144,7 @@ impl Mosh {
             shutdown_requested: false,
             net_device,
             tcp_stack,
+            dman,
         }
     }
 
@@ -153,9 +158,9 @@ impl Mosh {
             } else {
                 // Login prompt on this TTY
                 self.tty.clear();
-                self.tty.write_line(&format!("Mophere OS 0.1.0 — tty{}", self.active_tty + 1));
+                self.tty.write_line(&format!("\x1b[1;36mMophere OS 0.1.0\x1b[0m — tty{}", self.active_tty + 1));
                 self.tty.write_line("");
-                self.tty.write_str("login: ");
+                self.tty.write_str("\x1b[1mlogin:\x1b[0m ");
                 let username = self.tty.read_line();
 
                 // Check for TTY switch during read_line
@@ -176,7 +181,7 @@ impl Mosh {
                 let target_uid = match self.registry.get(uid_key.as_bytes()) {
                     Ok(RegistryData::Int(v)) => v as Uid,
                     _ => {
-                        self.tty.write_line("Login incorrect");
+                        self.tty.write_line("\x1b[31mLogin incorrect\x1b[0m");
                         self.tty.write_line("");
                         continue;
                     }
@@ -197,7 +202,7 @@ impl Mosh {
                             self.sessions[self.active_tty].logged_in = true;
                         }
                         Err(_) => {
-                            self.tty.write_line("Login incorrect");
+                            self.tty.write_line("\x1b[31mLogin incorrect\x1b[0m");
                             self.tty.write_line("");
                             continue;
                         }
@@ -225,7 +230,7 @@ impl Mosh {
                             self.sessions[self.active_tty].logged_in = true;
                         }
                         Err(_) => {
-                            self.tty.write_line("Login incorrect");
+                            self.tty.write_line("\x1b[31mLogin incorrect\x1b[0m");
                             self.tty.write_line("");
                             continue;
                         }
@@ -245,8 +250,8 @@ impl Mosh {
     /// Interactive shell loop (runs until exit/logout or TTY switch)
     fn shell_loop(&mut self) {
         self.tty.clear();
-        self.tty.write_line("Mophere OS — mosh.k shell");
-        self.tty.write_line("Type 'help' for available commands.");
+        self.tty.write_line("\x1b[1;36mMophere OS\x1b[0m — mosh.k shell");
+        self.tty.write_line("Type '\x1b[1mhelp\x1b[0m' for available commands.");
         self.tty.write_line("");
 
         // Source /etc/profile if it exists
@@ -256,7 +261,7 @@ impl Mosh {
 
         while self.running {
             let sigil = if self.sessions[self.active_tty].uid == UID_ROOT { "#" } else { "$" };
-            let prompt = format!("{}@mophere:{} {} ", self.sessions[self.active_tty].username, self.sessions[self.active_tty].cwd, sigil);
+            let prompt = format!("\x1b[1;32m{}@mophere\x1b[0m:\x1b[1;34m{}\x1b[0m {} ", self.sessions[self.active_tty].username, self.sessions[self.active_tty].cwd, sigil);
             self.tty.write_str(&prompt);
 
             let line = self.tty.read_line();
@@ -522,7 +527,7 @@ impl Mosh {
             "chown" => self.cmd_chown(args),
             "useradd" => self.cmd_useradd(args),
             "passwd" => self.cmd_passwd(args),
-            "container" => self.cmd_container(args),
+            "podctl" | "container" => self.cmd_podctl(args),
             "tty" => self.tty.write_line(&format!("tty{}", self.active_tty + 1)),
             "driver" => self.cmd_driver(args),
             // Phase 3 commands
@@ -543,9 +548,15 @@ impl Mosh {
             "wget" | "curl" => self.cmd_wget(args),
             "ping" => self.cmd_ping(args),
             "neofetch" => self.cmd_neofetch(),
+            // Phase 5: dman service manager
+            "pherectl" => self.cmd_pherectl(args),
+            "syslogctl" => self.cmd_syslogctl(args),
             _ => {
-                self.tty.write_str("mosh: command not found: ");
-                self.tty.write_line(cmd);
+                // PATH lookup: try to execute as a script from PATH dirs
+                if !self.try_path_exec(cmd, args) {
+                    self.tty.write_str("\x1b[31mmosh: command not found:\x1b[0m ");
+                    self.tty.write_line(cmd);
+                }
             }
         }
     }
@@ -613,8 +624,18 @@ impl Mosh {
         self.tty.write_line("User Management:");
         self.tty.write_line("  whoami/id/su/sudo/chmod/chown/useradd/passwd");
         self.tty.write_line("");
-        self.tty.write_line("Containers:  container create|ls|start|stop|rm|inspect|exec");
+        self.tty.write_line("Containers:  podctl create|ls|start|stop|rm|inspect|exec");
         self.tty.write_line("Drivers:     driver ls|devices|bind|unbind|info|probe");
+        self.tty.write_line("");
+        self.tty.write_line("Service Manager (dman):");
+        self.tty.write_line("  pherectl list          List all services");
+        self.tty.write_line("  pherectl status <svc>  Show service status");
+        self.tty.write_line("  pherectl start <svc>   Start a service");
+        self.tty.write_line("  pherectl stop <svc>    Stop a service");
+        self.tty.write_line("  pherectl restart <svc> Restart a service");
+        self.tty.write_line("  pherectl enable <svc>  Enable at boot");
+        self.tty.write_line("  pherectl disable <svc> Disable at boot");
+        self.tty.write_line("  syslogctl [-u <svc>] [-n <N>]  View service logs");
     }
 
     fn cmd_cd(&mut self, args: &[&str]) {
@@ -830,7 +851,8 @@ impl Mosh {
             self.tty.write_line("mpkg: missing operation");
             self.tty.write_line("  -S <pkg>  Install    -R <pkg>  Remove");
             self.tty.write_line("  -Ss <kw>  Search     -Qs       List installed");
-            self.tty.write_line("  -Qi <pkg> Info       --snapshot create|list");
+            self.tty.write_line("  -Qi <pkg> Info       -Syu      System upgrade");
+            self.tty.write_line("  --snapshot create|list|restore");
             return;
         }
 
@@ -928,6 +950,21 @@ impl Mosh {
                 }
                 _ => self.tty.write_line("mpkg --snapshot: create|list|restore <id>"),
             },
+            "-Syu" => {
+                self.tty.write_line(":: Synchronizing package databases...");
+                let installed = Mpkg::list_installed(&self.registry);
+                self.tty.write_line(&format!("   {} packages installed", installed.len()));
+                let upgrades = Mpkg::check_upgrades(&self.registry);
+                if upgrades.is_empty() {
+                    self.tty.write_line("\x1b[1;32m there is nothing to do\x1b[0m");
+                } else {
+                    for (name, old_ver, new_ver) in &upgrades {
+                        self.tty.write_line(&format!("  {} {} -> {}", name, old_ver, new_ver));
+                    }
+                    let count = Mpkg::upgrade_all(&self.registry);
+                    self.tty.write_line(&format!(":: {} packages upgraded", count));
+                }
+            }
             _ => self.tty.write_line(&format!("mpkg: unknown operation: {}", args[0])),
         }
     }
@@ -1337,15 +1374,15 @@ impl Mosh {
         }
     }
 
-    fn cmd_container(&mut self, args: &[&str]) {
+    fn cmd_podctl(&mut self, args: &[&str]) {
         if args.is_empty() {
-            self.tty.write_line("container: usage: container <create|ls|start|stop|rm|inspect|exec> ...");
+            self.tty.write_line("podctl: usage: podctl <create|ls|start|stop|rm|inspect|exec> ...");
             return;
         }
 
         // Container management requires root
         if self.sessions[self.active_tty].uid != UID_ROOT {
-            self.tty.write_line("container: permission denied (must be root)");
+            self.tty.write_line("podctl: permission denied (must be root)");
             return;
         }
 
@@ -1354,7 +1391,7 @@ impl Mosh {
                 let name = match args.get(1) {
                     Some(&n) => n,
                     None => {
-                        self.tty.write_line("container create: missing name");
+                        self.tty.write_line("podctl create: missing name");
                         return;
                     }
                 };
@@ -1365,9 +1402,9 @@ impl Mosh {
                         config.hostname = String::from(name);
                         let cinitd = Cinitd::new(config);
                         self.container_envs.insert(id, cinitd);
-                        self.tty.write_line(&format!("container created: id={} name={}", id, name));
+                        self.tty.write_line(&format!("pod created: id={} name={}", id, name));
                     }
-                    Err(e) => self.tty.write_line(&format!("container create: {:?}", e)),
+                    Err(e) => self.tty.write_line(&format!("podctl create: {:?}", e)),
                 }
             }
             "ls" | "list" => {
@@ -1395,33 +1432,33 @@ impl Mosh {
                 let id = match Self::parse_container_id(args.get(1)) {
                     Some(id) => id,
                     None => {
-                        self.tty.write_line("container start: missing or invalid id");
+                        self.tty.write_line("podctl start: missing or invalid id");
                         return;
                     }
                 };
                 match self.container_mgr.start_container(id) {
-                    Ok(()) => self.tty.write_line(&format!("container {} started", id)),
-                    Err(e) => self.tty.write_line(&format!("container start: {:?}", e)),
+                    Ok(()) => self.tty.write_line(&format!("pod {} started", id)),
+                    Err(e) => self.tty.write_line(&format!("podctl start: {:?}", e)),
                 }
             }
             "stop" => {
                 let id = match Self::parse_container_id(args.get(1)) {
                     Some(id) => id,
                     None => {
-                        self.tty.write_line("container stop: missing or invalid id");
+                        self.tty.write_line("podctl stop: missing or invalid id");
                         return;
                     }
                 };
                 match self.container_mgr.stop_container(id) {
-                    Ok(()) => self.tty.write_line(&format!("container {} stopped", id)),
-                    Err(e) => self.tty.write_line(&format!("container stop: {:?}", e)),
+                    Ok(()) => self.tty.write_line(&format!("pod {} stopped", id)),
+                    Err(e) => self.tty.write_line(&format!("podctl stop: {:?}", e)),
                 }
             }
             "rm" | "remove" => {
                 let id = match Self::parse_container_id(args.get(1)) {
                     Some(id) => id,
                     None => {
-                        self.tty.write_line("container rm: missing or invalid id");
+                        self.tty.write_line("podctl rm: missing or invalid id");
                         return;
                     }
                 };
@@ -1429,18 +1466,18 @@ impl Mosh {
                     Ok(seg) => {
                         self.container_envs.remove(&id);
                         self.tty.write_line(&format!(
-                            "container {} destroyed (PID segment {} returned)",
+                            "pod {} destroyed (PID segment {} returned)",
                             id, seg.base.0
                         ));
                     }
-                    Err(e) => self.tty.write_line(&format!("container rm: {:?}", e)),
+                    Err(e) => self.tty.write_line(&format!("podctl rm: {:?}", e)),
                 }
             }
             "inspect" => {
                 let id = match Self::parse_container_id(args.get(1)) {
                     Some(id) => id,
                     None => {
-                        self.tty.write_line("container inspect: missing or invalid id");
+                        self.tty.write_line("podctl inspect: missing or invalid id");
                         return;
                     }
                 };
@@ -1464,30 +1501,30 @@ impl Mosh {
                         self.tty.write_line(&format!("  NS net:    {}", c.namespace.net));
                         self.tty.write_line(&format!("  MPMC id:   {}", c.mpmc_router_id));
                     }
-                    None => self.tty.write_line("container inspect: not found"),
+                    None => self.tty.write_line("podctl inspect: not found"),
                 }
             }
             "exec" => {
                 let id = match Self::parse_container_id(args.get(1)) {
                     Some(id) => id,
                     None => {
-                        self.tty.write_line("container exec: missing or invalid id");
+                        self.tty.write_line("podctl exec: missing or invalid id");
                         return;
                     }
                 };
                 if args.len() < 3 {
-                    self.tty.write_line("container exec: missing command");
+                    self.tty.write_line("podctl exec: missing command");
                     return;
                 }
 
                 // Check container is running
                 match self.container_mgr.get_container(id) {
                     Some(c) if c.state != ContainerState::Running => {
-                        self.tty.write_line("container exec: container is not running");
+                        self.tty.write_line("podctl exec: pod is not running");
                         return;
                     }
                     None => {
-                        self.tty.write_line("container exec: not found");
+                        self.tty.write_line("podctl exec: not found");
                         return;
                     }
                     _ => {}
@@ -1497,7 +1534,7 @@ impl Mosh {
                 let cinitd = match self.container_envs.get(&id) {
                     Some(c) => c,
                     None => {
-                        self.tty.write_line("container exec: no environment for this container");
+                        self.tty.write_line("podctl exec: no environment for this pod");
                         return;
                     }
                 };
@@ -1592,7 +1629,7 @@ impl Mosh {
                     }
                     _ => {
                         self.tty.write_line(&format!(
-                            "container exec: unknown command '{}' (available: ls, cat, touch, mkdir, write, hostname)",
+                            "podctl exec: unknown command '{}' (available: ls, cat, touch, mkdir, write, hostname)",
                             sub_cmd
                         ));
                     }
@@ -1996,58 +2033,52 @@ impl Mosh {
     // ── Phase 3: System Introspection ───────────────────────────────
 
     fn cmd_ps(&self) {
-        self.tty.write_line("PID  SERVICE         SIG  STATE      CRITICAL");
-        let services: &[(&str, &str, &str, bool)] = &[
-            ("kernel",       "S1", "running", true),
-            ("ioutils.k",    "S1", "running", true),
-            ("fsdriver.k",   "S1", "running", true),
-            ("mosh.k",       "S1", "running", false),
-            ("mpkg.k",       "S1", "running", false),
-            ("rump.k",       "S1", "registered", false),
-            ("dde.k",        "S1", "registered", false),
-            ("ghost.k",      "S1", "running", false),
-            ("netstack.k",   "S2", "running", false),
-            ("acpihandler.k","S1", "running", false),
-        ];
-        for (i, &(name, sig, state, critical)) in services.iter().enumerate() {
+        self.tty.write_line("PID  SERVICE          STATE      RESTART  CRITICAL");
+        for (i, unit) in self.dman.list().iter().enumerate() {
             self.tty.write_line(&format!(
-                "{:<4} {:<15} {:<4} {:<10} {}",
-                i, name, sig, state, if critical { "yes" } else { "no" }
+                "{:<4} {:<16} {:<10} {:<8} {}",
+                i, unit.name, unit.state.as_str(),
+                unit.restart_count,
+                if unit.critical { "yes" } else { "no" }
             ));
         }
     }
 
     fn cmd_service(&self, args: &[&str]) {
         if args.is_empty() {
-            self.tty.write_line("service: usage: service <ls|info> ...");
+            self.tty.write_line("service: usage: service <ls|info> <name>");
             return;
         }
         match args[0] {
             "ls" | "list" => {
-                self.tty.write_line("ID  SERVICE         VERSION  SIG  CAPABILITIES");
-                let services: &[(u32, &str, &str, &str, &str)] = &[
-                    (0, "ioutils.k",    "0.1.0", "S1", "irq(1)"),
-                    (1, "fsdriver.k",   "0.1.0", "S1", "fs,dma"),
-                    (2, "mosh.k",       "0.1.0", "S1", "fs,proc,reg"),
-                    (3, "mpkg.k",       "0.1.0", "S1", "fs,reg(rw)"),
-                    (4, "rump.k",       "0.1.0", "S1", "dma,irq,pcie"),
-                    (5, "dde.k",        "0.1.0", "S1", "dma,irq,pcie"),
-                    (6, "ghost.k",      "0.1.0", "S1", "reg"),
-                    (7, "netstack.k",   "0.1.0", "S2", "net"),
-                    (8, "acpihandler.k","0.1.0", "S1", "irq(9)"),
-                ];
-                for &(id, name, ver, sig, caps) in services {
+                self.tty.write_line("SERVICE          STATE      ENABLED  CRITICAL");
+                for unit in self.dman.list() {
                     self.tty.write_line(&format!(
-                        "{:<3} {:<15} {:<8} {:<4} {}",
-                        id, name, ver, sig, caps
+                        "{:<16} {:<10} {:<8} {}",
+                        unit.name, unit.state.as_str(),
+                        if unit.enabled { "yes" } else { "no" },
+                        if unit.critical { "yes" } else { "no" }
                     ));
                 }
             }
             "info" => {
                 if let Some(&name) = args.get(1) {
-                    self.tty.write_line(&format!("  Name:   {}", name));
-                    self.tty.write_line("  State:  running");
-                    self.tty.write_line("  Pool:   no");
+                    if let Some(unit) = self.dman.get(name) {
+                        self.tty.write_line(&format!("  Name:        {}", unit.name));
+                        self.tty.write_line(&format!("  Description: {}", unit.description));
+                        self.tty.write_line(&format!("  State:       {}", unit.state.as_str()));
+                        self.tty.write_line(&format!("  Type:        {:?}", unit.service_type));
+                        self.tty.write_line(&format!("  Restart:     {:?}", unit.restart_policy));
+                        self.tty.write_line(&format!("  Critical:    {}", unit.critical));
+                        self.tty.write_line(&format!("  Enabled:     {}", unit.enabled));
+                        self.tty.write_line(&format!("  Restarts:    {}", unit.restart_count));
+                        if !unit.after.is_empty() {
+                            let deps: Vec<&str> = unit.after.iter().map(|s| s.as_str()).collect();
+                            self.tty.write_line(&format!("  After:       {}", deps.join(", ")));
+                        }
+                    } else {
+                        self.tty.write_line(&format!("service: '{}' not found", name));
+                    }
                 } else {
                     self.tty.write_line("service info: missing service name");
                 }
@@ -2361,6 +2392,228 @@ impl Mosh {
             "                      Containers: {}", containers));
         self.tty.write_line(&format!(
             "                      TTYs: 8 (active: tty{})", self.active_tty + 1));
+    }
+
+    // ── Phase 5: dman CLI (pherectl + syslogctl) ─────────────────────
+
+    fn cmd_pherectl(&mut self, args: &[&str]) {
+        if args.is_empty() {
+            self.tty.write_line("pherectl: usage: pherectl <list|status|start|stop|restart|enable|disable> [service]");
+            return;
+        }
+        match args[0] {
+            "list" | "ls" => {
+                self.tty.write_line("SERVICE          STATE      ENABLED  RESTART-POLICY  RESTARTS");
+                for unit in self.dman.list() {
+                    self.tty.write_line(&format!(
+                        "{:<16} {:<10} {:<8} {:<15} {}",
+                        unit.name, unit.state.as_str(),
+                        if unit.enabled { "yes" } else { "no" },
+                        match unit.restart_policy {
+                            RestartPolicy::No => "no",
+                            RestartPolicy::OnFailure => "on-failure",
+                            RestartPolicy::Always => "always",
+                        },
+                        unit.restart_count,
+                    ));
+                }
+            }
+            "status" => {
+                let name = match args.get(1) {
+                    Some(n) => *n,
+                    None => {
+                        // Show summary
+                        let total = self.dman.list().len();
+                        let running = self.dman.list().iter()
+                            .filter(|u| u.state == ServiceState::Running).count();
+                        let failed = self.dman.list().iter()
+                            .filter(|u| u.state == ServiceState::Failed).count();
+                        self.tty.write_line(&format!(
+                            "dman: {} services ({} running, {} failed, {} logs)",
+                            total, running, failed, self.dman.log_count()
+                        ));
+                        return;
+                    }
+                };
+                if let Some(unit) = self.dman.get(name) {
+                    let active = if unit.state == ServiceState::Running { "active (running)" }
+                        else { unit.state.as_str() };
+                    self.tty.write_line(&format!("● {}", unit.name));
+                    self.tty.write_line(&format!("     Loaded: {}", unit.description));
+                    self.tty.write_line(&format!("     Active: {}", active));
+                    self.tty.write_line(&format!("    Enabled: {}", if unit.enabled { "yes" } else { "no" }));
+                    self.tty.write_line(&format!("   Critical: {}", if unit.critical { "yes" } else { "no" }));
+                    self.tty.write_line(&format!("   Restarts: {}", unit.restart_count));
+                    if !unit.after.is_empty() {
+                        let deps: Vec<&str> = unit.after.iter().map(|s| s.as_str()).collect();
+                        self.tty.write_line(&format!("      After: {}", deps.join(", ")));
+                    }
+                    // Show recent logs for this service
+                    let logs = self.dman.get_logs(Some(name), 5);
+                    if !logs.is_empty() {
+                        self.tty.write_line("");
+                        for entry in logs.iter().rev() {
+                            self.tty.write_line(&format!(
+                                "  [{}] {} {}: {}",
+                                entry.tick, entry.level.as_str(), entry.service, entry.message
+                            ));
+                        }
+                    }
+                } else {
+                    self.tty.write_line(&format!("pherectl: service '{}' not found", name));
+                }
+            }
+            "start" => {
+                if let Some(&name) = args.get(1) {
+                    match self.dman.start(name) {
+                        Ok(()) => self.tty.write_line(&format!("Started {}", name)),
+                        Err(e) => self.tty.write_line(&format!("pherectl: {}", e)),
+                    }
+                } else {
+                    self.tty.write_line("pherectl start: missing service name");
+                }
+            }
+            "stop" => {
+                if let Some(&name) = args.get(1) {
+                    match self.dman.stop(name) {
+                        Ok(()) => self.tty.write_line(&format!("Stopped {}", name)),
+                        Err(e) => self.tty.write_line(&format!("pherectl: {}", e)),
+                    }
+                } else {
+                    self.tty.write_line("pherectl stop: missing service name");
+                }
+            }
+            "restart" => {
+                if let Some(&name) = args.get(1) {
+                    match self.dman.restart(name) {
+                        Ok(()) => self.tty.write_line(&format!("Restarted {}", name)),
+                        Err(e) => self.tty.write_line(&format!("pherectl: {}", e)),
+                    }
+                } else {
+                    self.tty.write_line("pherectl restart: missing service name");
+                }
+            }
+            "enable" => {
+                if let Some(&name) = args.get(1) {
+                    match self.dman.enable(name) {
+                        Ok(()) => self.tty.write_line(&format!("Enabled {}", name)),
+                        Err(e) => self.tty.write_line(&format!("pherectl: {}", e)),
+                    }
+                } else {
+                    self.tty.write_line("pherectl enable: missing service name");
+                }
+            }
+            "disable" => {
+                if let Some(&name) = args.get(1) {
+                    match self.dman.disable(name) {
+                        Ok(()) => self.tty.write_line(&format!("Disabled {}", name)),
+                        Err(e) => self.tty.write_line(&format!("pherectl: {}", e)),
+                    }
+                } else {
+                    self.tty.write_line("pherectl disable: missing service name");
+                }
+            }
+            _ => self.tty.write_line(&format!("pherectl: unknown command '{}'", args[0])),
+        }
+    }
+
+    fn cmd_syslogctl(&self, args: &[&str]) {
+        let mut service_filter: Option<&str> = None;
+        let mut limit: usize = 50;
+
+        // Parse flags: -u <service>, -n <count>
+        let mut i = 0;
+        while i < args.len() {
+            match args[i] {
+                "-u" | "--unit" => {
+                    if let Some(&name) = args.get(i + 1) {
+                        service_filter = Some(name);
+                        i += 2;
+                    } else {
+                        self.tty.write_line("syslogctl: -u requires a service name");
+                        return;
+                    }
+                }
+                "-n" | "--lines" => {
+                    if let Some(&n) = args.get(i + 1) {
+                        limit = n.parse().unwrap_or(50);
+                        i += 2;
+                    } else {
+                        self.tty.write_line("syslogctl: -n requires a number");
+                        return;
+                    }
+                }
+                "-f" | "--follow" => {
+                    self.tty.write_line("syslogctl: --follow not supported (no async)");
+                    return;
+                }
+                _ => {
+                    // Treat bare arg as service filter
+                    service_filter = Some(args[i]);
+                    i += 1;
+                }
+            }
+        }
+
+        let logs = self.dman.get_logs(service_filter, limit);
+        if logs.is_empty() {
+            match service_filter {
+                Some(name) => self.tty.write_line(&format!("-- No logs for {} --", name)),
+                None => self.tty.write_line("-- No logs --"),
+            }
+            return;
+        }
+
+        // Print in chronological order (get_logs returns newest-first)
+        for entry in logs.iter().rev() {
+            self.tty.write_line(&format!(
+                "[{:>6}] {} {}: {}",
+                entry.tick, entry.level.as_str(), entry.service, entry.message
+            ));
+        }
+        self.tty.write_line(&format!("-- {} entries shown --", logs.len()));
+    }
+
+    fn try_path_exec(&mut self, cmd: &str, _args: &[&str]) -> bool {
+        // Get PATH from current session env
+        let path_val = match self.sessions[self.active_tty].env.get("PATH") {
+            Some(p) => p.clone(),
+            None => return false,
+        };
+
+        // Search each PATH directory for the command
+        for dir in path_val.split(':') {
+            let script_path = if dir.ends_with('/') {
+                format!("{}{}", dir, cmd)
+            } else {
+                format!("{}/{}", dir, cmd)
+            };
+
+            // Try exact name first, then with .sh extension
+            for candidate in &[script_path.clone(), format!("{}.sh", script_path)] {
+                if let Ok(data) = self.vfs.read_file(candidate) {
+                    if let Ok(text) = core::str::from_utf8(&data) {
+                        let text = String::from(text);
+                        // Execute as script (same as cmd_source)
+                        for line in text.lines() {
+                            let line = line.trim();
+                            if line.is_empty() || line.starts_with('#') {
+                                continue;
+                            }
+                            let expanded = self.expand_vars(line);
+                            let expanded = expanded.trim();
+                            if expanded.contains('|') {
+                                self.execute_pipeline(expanded);
+                            } else {
+                                self.execute(expanded);
+                            }
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Resolve a path relative to cwd

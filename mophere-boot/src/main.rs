@@ -18,6 +18,7 @@ use mophere_l1::vfs::VfsManager;
 use mophere_l1::mreg::{MRegistry, RegistryData};
 use mophere_l1::mpkg::Mpkg;
 use mophere_l1::mosh::Mosh;
+use mophere_l1::dman::{Dman, ServiceUnit, ServiceType, RestartPolicy};
 use mophere_l1::services::login::LoginService;
 use mophere_l1::services::privmgr::PrivManager;
 use mophere_l1::phered::{Phered, Capability};
@@ -389,7 +390,40 @@ fn main(_image_handle: Handle, mut system_table: SystemTable<Boot>) -> Status {
         (None, None)
     };
 
-    let mut mosh = Mosh::new(vfs, console, registry, login, container_mgr, ghost, loopback, boot_log, net_device, tcp_stack);
+    // ── dman: Service Manager ────────────────────────────────────────
+    let mut dman = Dman::new();
+
+    let svc_defs: &[(&str, &str, ServiceType, bool, bool, &[&str])] = &[
+        ("ioutils.k",      "Framebuffer console + keyboard I/O",  ServiceType::Service, true,  true, &[]),
+        ("fsdriver.k",     "Filesystem driver (RamFs provider)",   ServiceType::Service, true,  true, &[]),
+        ("mosh.k",         "Mophere interactive shell",            ServiceType::Service, false, true, &["ioutils.k", "fsdriver.k"]),
+        ("mpkg.k",         "Package manager",                      ServiceType::Service, false, true, &["fsdriver.k"]),
+        ("ghost.k",        "Certificate revocation sync client",   ServiceType::Service, false, true, &[]),
+        ("netstack.k",     "Network stack (loopback provider)",    ServiceType::Service, false, true, &[]),
+        ("acpihandler.k",  "ACPI power management",                ServiceType::Service, true,  true, &[]),
+        ("rump.k",         "NetBSD Rump Kernel compat layer",      ServiceType::Service, false, false, &[]),
+        ("dde.k",          "Linux DDE compat layer",               ServiceType::Service, false, false, &[]),
+    ];
+
+    for &(name, desc, stype, critical, enabled, after) in svc_defs {
+        let unit = ServiceUnit {
+            name: String::from(name),
+            description: String::from(desc),
+            service_type: stype,
+            state: mophere_l1::dman::ServiceState::Stopped,
+            restart_policy: if critical { RestartPolicy::Always } else { RestartPolicy::OnFailure },
+            after: after.iter().map(|s| String::from(*s)).collect(),
+            critical,
+            started_at: 0,
+            restart_count: 0,
+            enabled,
+        };
+        dman.register(unit);
+    }
+    dman.boot_all();
+    boot_log.push(format!("[0.15] dman: {} services managed, boot sequence complete", dman.list().len()));
+
+    let mut mosh = Mosh::new(vfs, console, registry, login, container_mgr, ghost, loopback, boot_log, net_device, tcp_stack, dman);
     mosh.run();
 
     Status::SUCCESS
