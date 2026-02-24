@@ -42,10 +42,17 @@ def main():
                 cmd.append("--release")
             run(cmd, cwd=root)
 
-    # Step 3: Assemble image
+    # Step 3: Assemble ESP image
     print("\n--- Assembling system image ---")
     mkimage = os.path.join(root, "scripts", "mkimage.py")
     run([sys.executable, mkimage], cwd=root)
+
+    # Step 4: Build GPT disk image (if staging dir exists from fetch_packages.py)
+    staging_dir = os.path.join(root, "target", "staging")
+    if os.path.isdir(staging_dir) or "--disk" in sys.argv:
+        print("\n--- Building GPT disk image ---")
+        mkdisk = os.path.join(root, "scripts", "mkdisk.py")
+        run([sys.executable, mkdisk], cwd=root)
 
     print("\n=== Build complete ===")
 

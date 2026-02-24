@@ -50,6 +50,11 @@ impl VfsManager {
         }
     }
 
+    /// Register a filesystem provider (delegates to FsDriver)
+    pub fn register_provider(&mut self, provider: alloc::boxed::Box<dyn crate::services::fsdriver::FileSystemProvider>) -> Result<(), crate::aggregator::AggregatorError> {
+        self.fs_driver.register_provider(provider)
+    }
+
     /// Set the current caller credentials (called when switching users)
     pub fn set_caller(&self, cred: CallerCred) {
         self.caller.set(cred);

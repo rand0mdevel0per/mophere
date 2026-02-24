@@ -5,4 +5,7 @@ compatibility_date = "2024-12-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "ghost-authority-db"
-database_id = "placeholder-change-me"
+database_id = "a793f140-efb7-4d9f-a7e8-cb3671b7a753"
+
+[vars]
+ADMIN_TOKEN = "mophere-admin-2024"

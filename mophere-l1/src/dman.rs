@@ -200,6 +200,11 @@ impl Dman {
         Ok(())
     }
 
+    /// Check if a service is in Running state
+    pub fn is_running(&self, name: &str) -> bool {
+        self.services.get(name).map_or(false, |u| u.state == ServiceState::Running)
+    }
+
     /// Get service info
     pub fn get(&self, name: &str) -> Option<&ServiceUnit> {
         self.services.get(name)
@@ -210,15 +215,21 @@ impl Dman {
         self.services.values().collect()
     }
 
-    /// Start all enabled services (boot sequence)
+    /// Start all enabled services (boot sequence, dependency-ordered)
     pub fn boot_all(&mut self) {
         let names: Vec<String> = self.services.keys().cloned().collect();
-        for name in &names {
-            if let Some(unit) = self.services.get(name) {
-                if unit.enabled && unit.state == ServiceState::Stopped {
-                    let _ = self.start(name);
+        loop {
+            let mut started_any = false;
+            for name in &names {
+                if let Some(unit) = self.services.get(name) {
+                    if unit.enabled && unit.state == ServiceState::Stopped {
+                        if self.start(name).is_ok() {
+                            started_any = true;
+                        }
+                    }
                 }
             }
+            if !started_any { break; }
         }
     }
 

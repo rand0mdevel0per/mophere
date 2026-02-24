@@ -290,6 +290,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bcc35a38544a891a5f7c865aca548a982ccb3b8650a5b06d0fd33a10283c56fc"
 
 [[package]]
+name = "linux-k"
+version = "0.1.0"
+dependencies = [
+ "mophere-core",
+ "mophere-l0",
+ "mophere-l1",
+ "mophere-sdk",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -355,8 +365,10 @@ dependencies = [
  "blake3",
  "crossbeam-queue",
  "ed25519-compact",
+ "hmac",
  "log",
  "mophere-core",
+ "sha2",
  "spin",
 ]
 
@@ -366,6 +378,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "crossbeam-epoch",
+ "ed25519-compact",
  "embedded-graphics",
  "hmac",
  "mophere-core",

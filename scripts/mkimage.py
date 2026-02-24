@@ -35,12 +35,12 @@ def main():
     # Build ESP directory structure
     esp_dir = os.path.join(out_dir, "esp")
     if os.path.exists(esp_dir):
-        shutil.rmtree(esp_dir)
+        shutil.rmtree(esp_dir, ignore_errors=True)
 
     boot_dir = os.path.join(esp_dir, "EFI", "BOOT")
     system_dir = os.path.join(esp_dir, "system")
-    os.makedirs(boot_dir)
-    os.makedirs(system_dir)
+    os.makedirs(boot_dir, exist_ok=True)
+    os.makedirs(system_dir, exist_ok=True)
 
     # Copy L0 kernel
     shutil.copy(efi_path, os.path.join(boot_dir, "BOOTX64.EFI"))
@@ -51,6 +51,18 @@ def main():
         dest = os.path.join(system_dir, name)
         shutil.copy(path, dest)
         print(f"  Service: {name}")
+
+    # Copy test_hello if it exists
+    test_hello = os.path.join(out_dir, "test_hello")
+    if os.path.exists(test_hello):
+        shutil.copy(test_hello, os.path.join(esp_dir, "test_hello"))
+        print(f"  Test binary: test_hello")
+
+    # Copy loop_test if it exists
+    loop_test = os.path.join(out_dir, "loop_test")
+    if os.path.exists(loop_test):
+        shutil.copy(loop_test, os.path.join(esp_dir, "loop_test"))
+        print(f"  Test binary: loop_test")
 
     # Generate manifest.toml
     write_manifest(system_dir, k_binaries)
@@ -63,8 +75,8 @@ def main():
 def find_efi(root):
     """Find the compiled mophere-boot.efi."""
     candidates = [
-        os.path.join(root, "target", "x86_64-unknown-uefi", "debug", "mophere-boot.efi"),
         os.path.join(root, "target", "x86_64-unknown-uefi", "release", "mophere-boot.efi"),
+        os.path.join(root, "target", "x86_64-unknown-uefi", "debug", "mophere-boot.efi"),
     ]
     for p in candidates:
         if os.path.exists(p):
@@ -87,8 +99,10 @@ def find_k_binaries(root):
         # Look for compiled binary
         k_name = f"{name}.k"
         candidates = [
-            os.path.join(root, "target", "x86_64-mophere", "debug", name),
+            os.path.join(root, "target", "x86_64-mophere", "release", f"{name}.k"),
             os.path.join(root, "target", "x86_64-mophere", "release", name),
+            os.path.join(root, "target", "x86_64-mophere", "debug", f"{name}.k"),
+            os.path.join(root, "target", "x86_64-mophere", "debug", name),
         ]
         for p in candidates:
             if os.path.exists(p):

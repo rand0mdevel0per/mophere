@@ -7,6 +7,10 @@ edition = "2021"
 name = "mosh_k"
 path = "src/lib.rs"
 
+[[bin]]
+name = "mosh"
+path = "src/main.rs"
+
 [dependencies]
 mophere-sdk = { path = "../../mophere-sdk" }
 mophere-core = { path = "../../mophere-core" }

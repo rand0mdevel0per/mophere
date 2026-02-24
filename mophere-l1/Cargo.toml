@@ -10,6 +10,8 @@ mophere-ipc = { path = "../mophere-ipc" }
 blake3 = { workspace = true }
 hmac = { version = "0.12", default-features = false }
 sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
+
+ed25519-compact = { version = "2.0", default-features = false, features = ["x25519"] }
 spin = "0.9"
 crossbeam-epoch = { version = "0.9", default-features = false, features = ["alloc"] }
 embedded-graphics = "0.8"

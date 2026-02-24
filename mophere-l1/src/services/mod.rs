@@ -11,3 +11,4 @@ pub mod privmgr;
 pub mod login;
 pub mod ghost;
 pub mod netdev;
+pub mod sshd;

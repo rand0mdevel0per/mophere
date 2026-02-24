@@ -110,6 +110,8 @@ pub struct TcpIpStack {
     dhcp_handle: Option<SocketHandle>,
     /// Active TCP socket handles
     tcp_handles: Vec<SocketHandle>,
+    /// Ephemeral port counter for http_get
+    next_ephemeral: u16,
 }
 
 impl TcpIpStack {
@@ -125,6 +127,7 @@ impl TcpIpStack {
             sockets,
             dhcp_handle: None,
             tcp_handles: Vec::new(),
+            next_ephemeral: 50000,
         }
     }
 
@@ -202,6 +205,19 @@ impl TcpIpStack {
         Err(String::from("DHCP timeout"))
     }
 
+    /// Create a configured smoltcp Interface (helper to avoid recreation)
+    fn make_iface<'a>(&self, dev: &'a mut SmolDevice<'_>) -> Interface {
+        let config = Config::new(HardwareAddress::Ethernet(self.mac));
+        let mut iface = Interface::new(config, dev, self.now());
+        if let Some(cidr) = self.ip_addr {
+            iface.update_ip_addrs(|addrs| { let _ = addrs.push(IpCidr::Ipv4(cidr)); });
+        }
+        if let Some(gw) = self.gateway {
+            iface.routes_mut().add_default_ipv4_route(gw).ok();
+        }
+        iface
+    }
+
     /// Open a TCP connection to ip:port. Returns a handle index.
     pub fn tcp_connect(
         &mut self,
@@ -209,19 +225,8 @@ impl TcpIpStack {
         remote_ip: [u8; 4],
         remote_port: u16,
     ) -> Result<usize, String> {
-        let config = Config::new(HardwareAddress::Ethernet(self.mac));
         let mut smol_dev = SmolDevice { inner: dev };
-        let mut iface = Interface::new(config, &mut smol_dev, self.now());
-
-        // Restore IP config
-        if let Some(cidr) = self.ip_addr {
-            iface.update_ip_addrs(|addrs| {
-                let _ = addrs.push(IpCidr::Ipv4(cidr));
-            });
-        }
-        if let Some(gw) = self.gateway {
-            iface.routes_mut().add_default_ipv4_route(gw).ok();
-        }
+        let mut iface = self.make_iface(&mut smol_dev);
 
         let tcp_rx = tcp::SocketBuffer::new(vec![0u8; 4096]);
         let tcp_tx = tcp::SocketBuffer::new(vec![0u8; 4096]);
@@ -261,25 +266,16 @@ impl TcpIpStack {
         }
         let handle = self.tcp_handles[idx];
 
-        let config = Config::new(HardwareAddress::Ethernet(self.mac));
         let mut smol_dev = SmolDevice { inner: dev };
-        let mut iface = Interface::new(config, &mut smol_dev, self.now());
-        if let Some(cidr) = self.ip_addr {
-            iface.update_ip_addrs(|addrs| { let _ = addrs.push(IpCidr::Ipv4(cidr)); });
-        }
-        if let Some(gw) = self.gateway {
-            iface.routes_mut().add_default_ipv4_route(gw).ok();
-        }
+        let mut iface = self.make_iface(&mut smol_dev);
 
         let sent = {
             let sock = self.sockets.get_mut::<TcpSocket>(handle);
             sock.send_slice(data).map_err(|_| String::from("send failed"))?
         };
 
-        // Poll to flush
         for _ in 0..10 {
             self.tick_ms += 5;
-            let mut smol_dev = SmolDevice { inner: dev };
             iface.poll(self.now(), &mut smol_dev, &mut self.sockets);
         }
         Ok(sent)
@@ -292,20 +288,11 @@ impl TcpIpStack {
         }
         let handle = self.tcp_handles[idx];
 
-        let config = Config::new(HardwareAddress::Ethernet(self.mac));
         let mut smol_dev = SmolDevice { inner: dev };
-        let mut iface = Interface::new(config, &mut smol_dev, self.now());
-        if let Some(cidr) = self.ip_addr {
-            iface.update_ip_addrs(|addrs| { let _ = addrs.push(IpCidr::Ipv4(cidr)); });
-        }
-        if let Some(gw) = self.gateway {
-            iface.routes_mut().add_default_ipv4_route(gw).ok();
-        }
+        let mut iface = self.make_iface(&mut smol_dev);
 
-        // Poll to receive
         for _ in 0..100 {
             self.tick_ms += 10;
-            let mut smol_dev = SmolDevice { inner: dev };
             iface.poll(self.now(), &mut smol_dev, &mut self.sockets);
 
             let sock = self.sockets.get_mut::<TcpSocket>(handle);
@@ -317,26 +304,19 @@ impl TcpIpStack {
                 return Err(String::from("connection closed"));
             }
         }
-        Ok(0) // no data yet
+        Ok(0)
     }
 
     /// Close a TCP connection
     pub fn tcp_close(&mut self, dev: &mut dyn RawNetDevice, idx: usize) {
         if idx >= self.tcp_handles.len() { return; }
         let handle = self.tcp_handles[idx];
-        let sock = self.sockets.get_mut::<TcpSocket>(handle);
-        sock.close();
+        self.sockets.get_mut::<TcpSocket>(handle).close();
 
-        // Poll to send FIN
-        let config = Config::new(HardwareAddress::Ethernet(self.mac));
         let mut smol_dev = SmolDevice { inner: dev };
-        let mut iface = Interface::new(config, &mut smol_dev, self.now());
-        if let Some(cidr) = self.ip_addr {
-            iface.update_ip_addrs(|addrs| { let _ = addrs.push(IpCidr::Ipv4(cidr)); });
-        }
+        let mut iface = self.make_iface(&mut smol_dev);
         for _ in 0..20 {
             self.tick_ms += 10;
-            let mut smol_dev = SmolDevice { inner: dev };
             iface.poll(self.now(), &mut smol_dev, &mut self.sockets);
         }
     }
@@ -346,15 +326,8 @@ impl TcpIpStack {
     pub fn dns_resolve(&mut self, dev: &mut dyn RawNetDevice, hostname: &str) -> Result<[u8; 4], String> {
         let dns_server = self.dns.ok_or_else(|| String::from("no DNS server configured"))?;
 
-        let config = Config::new(HardwareAddress::Ethernet(self.mac));
         let mut smol_dev = SmolDevice { inner: dev };
-        let mut iface = Interface::new(config, &mut smol_dev, self.now());
-        if let Some(cidr) = self.ip_addr {
-            iface.update_ip_addrs(|addrs| { let _ = addrs.push(IpCidr::Ipv4(cidr)); });
-        }
-        if let Some(gw) = self.gateway {
-            iface.routes_mut().add_default_ipv4_route(gw).ok();
-        }
+        let mut iface = self.make_iface(&mut smol_dev);
 
         // Build DNS A-record query packet
         let query = build_dns_query(hostname, 0xABCD);
@@ -415,37 +388,85 @@ impl TcpIpStack {
         self.dns_resolve(dev, hostname)
     }
 
-    /// Perform an HTTP GET request. Returns (status_code, body).
+    /// Perform an HTTP GET request using a single Interface for the entire lifecycle.
     pub fn http_get(&mut self, dev: &mut dyn RawNetDevice, ip: [u8; 4], port: u16, path: &str, host: &str) -> Result<(u16, Vec<u8>), String> {
-        let idx = self.tcp_connect(dev, ip, port)?;
+        let mut smol_dev = SmolDevice { inner: dev };
+        let mut iface = self.make_iface(&mut smol_dev);
 
-        // Build HTTP/1.1 request
-        let request = format!("GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: mophere/0.1\r\n\r\n", path, host);
-        self.tcp_send(dev, idx, request.as_bytes())?;
+        // Create TCP socket
+        let tcp_rx = tcp::SocketBuffer::new(vec![0u8; 4096]);
+        let tcp_tx = tcp::SocketBuffer::new(vec![0u8; 4096]);
+        let handle = self.sockets.add(TcpSocket::new(tcp_rx, tcp_tx));
+        let local_port = self.next_ephemeral;
+        self.next_ephemeral = self.next_ephemeral.wrapping_add(1).max(49152);
+        let remote = (Ipv4Address::new(ip[0], ip[1], ip[2], ip[3]), port);
 
-        // Read response
-        let mut response = Vec::new();
-        let mut buf = [0u8; 2048];
+        self.sockets.get_mut::<TcpSocket>(handle)
+            .connect(iface.context(), remote, local_port)
+            .map_err(|_| String::from("connect failed"))?;
+
+        // Poll until connected
+        let mut connected = false;
         for _ in 0..500 {
-            match self.tcp_recv(dev, idx, &mut buf) {
-                Ok(0) => {
-                    self.tick_ms += 10;
-                    // Check if connection closed
-                    if idx < self.tcp_handles.len() {
-                        let handle = self.tcp_handles[idx];
-                        let sock = self.sockets.get_mut::<TcpSocket>(handle);
-                        if !sock.is_active() { break; }
-                    }
-                }
-                Ok(n) => {
-                    response.extend_from_slice(&buf[..n]);
-                }
-                Err(_) => break,
+            self.tick_ms += 10;
+            iface.poll(self.now(), &mut smol_dev, &mut self.sockets);
+            let sock = self.sockets.get_mut::<TcpSocket>(handle);
+            if sock.may_send() {
+                connected = true;
+                break;
+            }
+            if sock.state() == tcp::State::Closed {
+                break;
             }
         }
-        self.tcp_close(dev, idx);
 
-        // Parse HTTP response
+        if !connected {
+            self.sockets.remove(handle);
+            return Err(String::from("connection timed out"));
+        }
+
+        // Send HTTP request
+        let request = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: mophere/0.1\r\n\r\n",
+            path, host
+        );
+        self.sockets.get_mut::<TcpSocket>(handle)
+            .send_slice(request.as_bytes())
+            .map_err(|_| String::from("send failed"))?;
+
+        // Flush send
+        for _ in 0..50 {
+            self.tick_ms += 10;
+            iface.poll(self.now(), &mut smol_dev, &mut self.sockets);
+        }
+
+        // Read response (longer timeout for QEMU NAT)
+        let mut response = Vec::new();
+        let mut buf = [0u8; 2048];
+        for _ in 0..1500 {
+            self.tick_ms += 10;
+            iface.poll(self.now(), &mut smol_dev, &mut self.sockets);
+            let sock = self.sockets.get_mut::<TcpSocket>(handle);
+            if sock.can_recv() {
+                if let Ok(n) = sock.recv_slice(&mut buf) {
+                    response.extend_from_slice(&buf[..n]);
+                }
+            } else if !sock.is_active() {
+                break;
+            }
+        }
+
+        // Close
+        self.sockets.get_mut::<TcpSocket>(handle).close();
+        for _ in 0..20 {
+            self.tick_ms += 10;
+            iface.poll(self.now(), &mut smol_dev, &mut self.sockets);
+        }
+        self.sockets.remove(handle);
+
+        if response.is_empty() {
+            return Err(String::from("empty response (no data received)"));
+        }
         parse_http_response(&response)
     }
 }
@@ -455,7 +476,10 @@ fn parse_http_response(data: &[u8]) -> Result<(u16, Vec<u8>), String> {
     // Find header/body separator
     let header_end = data.windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| String::from("malformed HTTP response"))?;
+        .ok_or_else(|| {
+            let preview = core::str::from_utf8(&data[..data.len().min(120)]).unwrap_or("(binary)");
+            alloc::format!("malformed HTTP response ({} bytes): {}", data.len(), preview)
+        })?;
 
     let header = core::str::from_utf8(&data[..header_end])
         .map_err(|_| String::from("invalid HTTP header"))?;

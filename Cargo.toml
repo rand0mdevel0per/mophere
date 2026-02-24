@@ -8,6 +8,16 @@ members = [
     "mophere-boot",
     "mophere-sdk",
     "services/mosh",
+    "services/linux",
+]
+default-members = [
+    "mophere-core",
+    "mophere-l0",
+    "mophere-l1",
+    "mophere-ipc",
+    "mophere-vfs",
+    "mophere-boot",
+    "mophere-sdk",
 ]
 resolver = "2"
 

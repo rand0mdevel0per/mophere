@@ -45,6 +45,10 @@ def main():
         os.makedirs(boot_dir)
         shutil.copy(efi_file, os.path.join(boot_dir, "BOOTX64.EFI"))
 
+    # Check for GPT disk image (has AHCI + ext4 partition)
+    disk_img = os.path.join(root, "target", "mophere-disk.img")
+    use_disk = os.path.exists(disk_img) and "--no-disk" not in sys.argv
+
     cmd = [
         qemu_exe,
         "-nodefaults",
@@ -54,6 +58,18 @@ def main():
         "-smp", "4",
         "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf}",
         "-drive", f"format=raw,file=fat:rw:{esp_dir}",
+    ]
+
+    if use_disk:
+        # Attach disk image via AHCI for ext4 partition access
+        cmd += [
+            "-drive", f"id=disk0,if=none,format=raw,file={disk_img}",
+            "-device", "ahci,id=ahci0",
+            "-device", "ide-hd,drive=disk0,bus=ahci0.0",
+        ]
+        print(f"AHCI disk: {disk_img}")
+
+    cmd += [
         "-netdev", "user,id=net0",
         "-device", "virtio-net-pci,netdev=net0",
         "-serial", "stdio",

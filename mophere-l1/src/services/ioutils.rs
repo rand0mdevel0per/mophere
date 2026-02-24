@@ -18,10 +18,57 @@ use core::cell::{Cell, UnsafeCell};
 use embedded_graphics::{
     prelude::*,
     pixelcolor::Rgb888,
-    mono_font::{ascii::FONT_10X20, MonoTextStyleBuilder, MonoTextStyle},
-    text::{Text, Baseline},
     primitives::{Rectangle, PrimitiveStyleBuilder},
 };
+use crate::font_data;
+
+// ── Serial (COM1) ───────────────────────────────────────────────────
+
+const COM1: u16 = 0x3F8;
+
+#[inline]
+fn serial_outb(port: u16, val: u8) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe { core::arch::asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack)); }
+}
+
+#[inline]
+fn serial_inb(port: u16) -> u8 {
+    let val: u8;
+    #[cfg(target_arch = "x86_64")]
+    unsafe { core::arch::asm!("in al, dx", out("al") val, in("dx") port, options(nomem, nostack)); }
+    #[cfg(not(target_arch = "x86_64"))]
+    { val = 0; }
+    val
+}
+
+/// Initialize COM1 (115200 baud, 8N1)
+pub fn serial_init() {
+    serial_outb(COM1 + 1, 0x00); // Disable interrupts
+    serial_outb(COM1 + 3, 0x80); // Enable DLAB
+    serial_outb(COM1 + 0, 0x01); // Baud divisor lo (115200)
+    serial_outb(COM1 + 1, 0x00); // Baud divisor hi
+    serial_outb(COM1 + 3, 0x03); // 8N1
+    serial_outb(COM1 + 2, 0xC7); // Enable FIFO
+    serial_outb(COM1 + 4, 0x0B); // RTS/DSR set
+}
+
+fn serial_write_byte(b: u8) {
+    // Wait for transmit buffer empty
+    while serial_inb(COM1 + 5) & 0x20 == 0 {
+        core::hint::spin_loop();
+    }
+    serial_outb(COM1, b);
+}
+
+fn serial_write_str(s: &str) {
+    for &b in s.as_bytes() {
+        if b == b'\n' {
+            serial_write_byte(b'\r');
+        }
+        serial_write_byte(b);
+    }
+}
 
 // ── Key Input ────────────────────────────────────────────────────────
 
@@ -37,7 +84,8 @@ pub enum Key {
     Left,
     Right,
     Tab,
-    F(u8), // Function keys F1-F12
+    F(u8),        // Function keys F1-F12
+    CtrlAltF(u8), // Ctrl+Alt+F1-F8 (TTY switch)
 }
 
 /// Input backend trait — platform provides keyboard events.
@@ -106,7 +154,7 @@ enum AnsiState {
 }
 
 /// Framebuffer descriptor — passed from bootloader after GOP init
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct FramebufferInfo {
     pub addr: usize,
     pub width: usize,
@@ -276,8 +324,9 @@ pub struct FbConsole {
 
 impl FbConsole {
     pub fn new(fb_info: FramebufferInfo, input: Box<dyn InputBackend>) -> Self {
-        let char_width = FONT_10X20.character_size.width as usize;
-        let char_height = FONT_10X20.character_size.height as usize;
+        serial_init();
+        let char_width = font_data::CHAR_WIDTH;
+        let char_height = font_data::CHAR_HEIGHT;
         let cols = fb_info.width / char_width;
         let rows = fb_info.height / char_height;
 
@@ -318,27 +367,42 @@ impl FbConsole {
         &mut ttys[self.active.get()]
     }
 
-    fn text_style_colored(&self, attr: CellAttr) -> MonoTextStyle<'static, Rgb888> {
-        MonoTextStyleBuilder::new()
-            .font(&FONT_10X20)
-            .text_color(ANSI_COLORS[attr.fg() as usize])
-            .background_color(ANSI_COLORS[attr.bg() as usize])
-            .build()
-    }
-
     // ── Low-level framebuffer ops (no grid update) ──────────────────
 
-    /// Draw a character to framebuffer at grid position with color
+    /// Draw a character to framebuffer at grid position with alpha-blended rendering
     fn draw_char_fb_colored(&self, col: usize, row: usize, ch: u8, attr: CellAttr) {
-        if ch < 0x20 || ch >= 0x7F {
+        if ch < font_data::FIRST_CHAR || ch > font_data::LAST_CHAR {
             return;
         }
-        let x = (col * self.char_width) as i32;
-        let y = (row * self.char_height) as i32;
-        let buf = [ch];
-        if let Ok(s) = core::str::from_utf8(&buf) {
-            let _ = Text::with_baseline(s, Point::new(x, y), self.text_style_colored(attr), Baseline::Top)
-                .draw(self.fb_mut());
+        let glyph_idx = (ch - font_data::FIRST_CHAR) as usize;
+        let glyph_offset = glyph_idx * font_data::CHAR_WIDTH * font_data::CHAR_HEIGHT;
+        let fg = ANSI_COLORS[attr.fg() as usize];
+        let bg = ANSI_COLORS[attr.bg() as usize];
+        let fb = self.fb_mut();
+        let px_x = col * self.char_width;
+        let px_y = row * self.char_height;
+
+        for gy in 0..font_data::CHAR_HEIGHT {
+            for gx in 0..font_data::CHAR_WIDTH {
+                let alpha = font_data::FONT_ATLAS[glyph_offset + gy * font_data::CHAR_WIDTH + gx] as u16;
+                let inv = 255 - alpha;
+                let r = ((fg.r() as u16 * alpha + bg.r() as u16 * inv) / 255) as u8;
+                let g = ((fg.g() as u16 * alpha + bg.g() as u16 * inv) / 255) as u8;
+                let b = ((fg.b() as u16 * alpha + bg.b() as u16 * inv) / 255) as u8;
+                let fx = px_x + gx;
+                let fy = px_y + gy;
+                if fx < fb.info.width && fy < fb.info.height {
+                    let offset = (fy * fb.info.stride + fx) * fb.info.bpp;
+                    let bytes = match fb.info.format {
+                        PixelFormat::Bgr => [b, g, r, 0],
+                        PixelFormat::Rgb => [r, g, b, 0],
+                    };
+                    unsafe {
+                        let ptr = (fb.info.addr as *mut u8).add(offset);
+                        core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, fb.info.bpp.min(4));
+                    }
+                }
+            }
         }
     }
 
@@ -615,9 +679,50 @@ impl FbConsole {
         self.cursor_visible.set(false);
     }
 
+    // ── Cursor Movement (for line editing) ─────────────────────────
+
+    fn move_cursor_left(&self) {
+        let tty = self.tty_mut();
+        if tty.cursor_col > 0 {
+            tty.cursor_col -= 1;
+        }
+    }
+
+    fn move_cursor_right(&self) {
+        let tty = self.tty_mut();
+        if tty.cursor_col + 1 < self.cols {
+            tty.cursor_col += 1;
+        }
+    }
+
+    /// Redraw buf[pos..] at current cursor position, clear trailing cell, restore cursor
+    fn redraw_line_tail(&self, buf: &[u8], pos: usize) {
+        let tty = self.tty_mut();
+        let saved_col = tty.cursor_col;
+        let saved_row = tty.cursor_row;
+        for &ch in &buf[pos..] {
+            let col = tty.cursor_col;
+            let row = tty.cursor_row;
+            if col >= self.cols { break; }
+            tty.set_with_attr(col, row, self.cols, ch, CellAttr::DEFAULT);
+            self.draw_char_fb_colored(col, row, ch, CellAttr::DEFAULT);
+            tty.cursor_col += 1;
+        }
+        // Clear one trailing cell (for backspace/delete)
+        let col = tty.cursor_col;
+        let row = tty.cursor_row;
+        if col < self.cols {
+            tty.set(col, row, self.cols, b' ');
+            self.clear_cell_fb(col, row);
+        }
+        tty.cursor_col = saved_col;
+        tty.cursor_row = saved_row;
+    }
+
     // ── Public API ───────────────────────────────────────────────────
 
     pub fn write_str(&self, s: &str) {
+        serial_write_str(s);
         for &b in s.as_bytes() {
             self.putc(b);
         }
@@ -631,6 +736,8 @@ impl FbConsole {
 
     pub fn write_line(&self, s: &str) {
         self.write_str(s);
+        serial_write_byte(b'\r');
+        serial_write_byte(b'\n');
         self.newline();
     }
 
@@ -644,7 +751,8 @@ impl FbConsole {
     }
 
     pub fn read_line(&self) -> String {
-        let mut buf = Vec::new();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut pos: usize = 0;
         self.draw_cursor();
         loop {
             let key = self.input.read_key_blocking();
@@ -655,16 +763,34 @@ impl FbConsole {
                     break;
                 }
                 Key::Backspace => {
-                    if !buf.is_empty() {
-                        buf.pop();
-                        self.putc(0x08);
+                    if pos > 0 {
+                        buf.remove(pos - 1);
+                        pos -= 1;
+                        self.move_cursor_left();
+                        self.redraw_line_tail(&buf, pos);
+                    }
+                }
+                Key::Left => {
+                    if pos > 0 {
+                        pos -= 1;
+                        self.move_cursor_left();
+                    }
+                }
+                Key::Right => {
+                    if pos < buf.len() {
+                        pos += 1;
+                        self.move_cursor_right();
                     }
                 }
                 Key::Char(c) => {
-                    buf.push(c);
+                    buf.insert(pos, c);
+                    pos += 1;
                     self.putc(c);
+                    if pos < buf.len() {
+                        self.redraw_line_tail(&buf, pos);
+                    }
                 }
-                Key::F(n) if n >= 1 && n <= NUM_TTYS as u8 => {
+                Key::CtrlAltF(n) if n >= 1 && n <= NUM_TTYS as u8 => {
                     let target = (n - 1) as usize;
                     if target != self.active.get() {
                         self.switch_tty(target);
@@ -701,7 +827,7 @@ impl FbConsole {
                     buf.push(c);
                     self.putc(b'*');
                 }
-                Key::F(n) if n >= 1 && n <= NUM_TTYS as u8 => {
+                Key::CtrlAltF(n) if n >= 1 && n <= NUM_TTYS as u8 => {
                     let target = (n - 1) as usize;
                     if target != self.active.get() {
                         self.switch_tty(target);
@@ -718,5 +844,10 @@ impl FbConsole {
 
     pub fn dimensions(&self) -> (usize, usize) {
         (self.cols, self.rows)
+    }
+
+    /// Expose keyboard input for Linux syscall layer
+    pub fn read_key(&self) -> Option<Key> {
+        self.input.read_key()
     }
 }

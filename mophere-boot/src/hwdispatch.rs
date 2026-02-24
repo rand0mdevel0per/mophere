@@ -14,7 +14,7 @@ use alloc::vec;
 
 pub struct HwDispatcher {
     pub fb_info: FramebufferInfo,
-    pub input: Box<dyn InputBackend>,
+    pub input: Option<Box<dyn InputBackend>>,
     pub net_device: Option<Box<dyn RawNetDevice>>,
     tick_ms: u64,
 }
@@ -22,7 +22,7 @@ pub struct HwDispatcher {
 impl HwDispatcher {
     pub fn new(
         fb_info: FramebufferInfo,
-        input: Box<dyn InputBackend>,
+        input: Option<Box<dyn InputBackend>>,
         net_device: Option<Box<dyn RawNetDevice>>,
     ) -> Self {
         Self { fb_info, input, net_device, tick_ms: 0 }
@@ -66,18 +66,23 @@ impl HwDispatcher {
                 r
             }
             hw::HW_KB_READ => {
-                loop {
-                    if let Some(key) = self.input.read_key() {
-                        return key_to_bytes(key);
+                if let Some(ref input) = self.input {
+                    loop {
+                        if let Some(key) = input.read_key() {
+                            return key_to_bytes(key);
+                        }
+                        core::hint::spin_loop();
                     }
-                    core::hint::spin_loop();
                 }
+                Vec::new()
             }
             hw::HW_KB_POLL => {
-                match self.input.read_key() {
-                    Some(key) => key_to_bytes(key),
-                    None => Vec::new(),
+                if let Some(ref input) = self.input {
+                    if let Some(key) = input.read_key() {
+                        return key_to_bytes(key);
+                    }
                 }
+                Vec::new()
             }
             hw::HW_NET_TX => {
                 if let Some(ref mut dev) = self.net_device {
@@ -122,5 +127,6 @@ fn key_to_bytes(key: Key) -> Vec<u8> {
         Key::Left => vec![7, 0],
         Key::Right => vec![8, 0],
         Key::F(n) => vec![9, n],
+        Key::CtrlAltF(n) => vec![10, n],
     }
 }

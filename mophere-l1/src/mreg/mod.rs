@@ -54,9 +54,9 @@ impl RegistryValue {
 
     /// Get the visible version at the given txid
     fn get_at(&self, txid: u64) -> Option<&ValueVersion> {
-        self.versions.iter()
-            .rev()
-            .find(|v| v.txid <= txid && !v.is_deleted)
+        // Find the latest version at or below txid — if it's a tombstone, key is deleted
+        let latest = self.versions.iter().rev().find(|v| v.txid <= txid)?;
+        if latest.is_deleted { None } else { Some(latest) }
     }
 }
 
@@ -414,8 +414,28 @@ impl MRegistry {
 
     /// List all keys (for debugging/enumeration)
     pub fn list_keys(&self) -> Vec<RegistryKey> {
-        let root = self.root.read();
-        root.keys.clone()
+        // Traverse to leftmost leaf, then follow right_link chain
+        let mut current = self.root.clone();
+        loop {
+            let node = current.read();
+            if node.is_leaf {
+                let mut keys = node.keys.clone();
+                let mut next = node.right_link.clone();
+                drop(node);
+                while let Some(right) = next {
+                    let rnode = right.read();
+                    keys.extend(rnode.keys.iter().cloned());
+                    next = rnode.right_link.clone();
+                }
+                return keys;
+            }
+            let child = node.children.first().cloned();
+            drop(node);
+            match child {
+                Some(c) => current = c,
+                None => return Vec::new(),
+            }
+        }
     }
 
     /// Current transaction ID

@@ -8,8 +8,9 @@ use crate::services::ioutils::{FbConsole, NUM_TTYS};
 use crate::services::login::LoginService;
 use crate::services::ghost::GhostService;
 use crate::services::netdev::{RawNetDevice, TcpIpStack};
+use crate::services::sshd::Sshd;
 use crate::mreg::{MRegistry, RegistryData};
-use crate::mpkg::Mpkg;
+use crate::mpkg::{Mpkg, json_extract_str};
 use crate::services::commands::GrepCommand;
 use crate::cinitd::{Cinitd, OciConfig};
 use crate::compat::{DriverManager, DriverOrigin, DriverState as DrvState};
@@ -25,6 +26,13 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use alloc::collections::BTreeMap;
 use alloc::format;
+
+/// Action to take after mosh.run() returns
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownAction {
+    PowerOff,
+    Reboot,
+}
 
 /// Per-TTY shell session state.
 /// Each virtual terminal has its own login context and shell state.
@@ -76,6 +84,8 @@ pub struct Mosh {
     container_envs: BTreeMap<ContainerId, Cinitd>,
     /// Driver manager (Rump + DDE compat layers)
     driver_mgr: DriverManager,
+    /// Active DDE environments (driver_id -> DdeEnvironment)
+    dde_envs: BTreeMap<u64, crate::compat::dde::DdeEnvironment>,
     /// Ghost service (certificate revocation sync client)
     ghost: GhostService,
     /// Loopback network provider
@@ -84,14 +94,20 @@ pub struct Mosh {
     boot_log: Vec<String>,
     /// Monotonic tick counter
     tick: u64,
-    /// Shutdown requested (exit UEFI)
+    /// Shutdown/reboot requested
     shutdown_requested: bool,
+    /// Reboot (vs power-off)
+    reboot_requested: bool,
     /// Raw network device (UEFI SNP or None)
     net_device: Option<Box<dyn RawNetDevice>>,
     /// TCP/IP stack (smoltcp-based)
     tcp_stack: Option<TcpIpStack>,
+    /// SSH daemon
+    sshd: Sshd,
     /// Service manager (dman)
     dman: Dman,
+    /// L0 hardware dispatch callback (cooperative MPMC processing)
+    dispatch_fn: Option<extern "sysv64" fn() -> bool>,
 }
 
 impl Mosh {
@@ -106,7 +122,9 @@ impl Mosh {
         boot_log: Vec<String>,
         net_device: Option<Box<dyn RawNetDevice>>,
         tcp_stack: Option<TcpIpStack>,
+        sshd: Sshd,
         dman: Dman,
+        dispatch_fn: Option<extern "sysv64" fn() -> bool>,
     ) -> Self {
         let mut sessions = Vec::with_capacity(NUM_TTYS);
         for _ in 0..NUM_TTYS {
@@ -137,25 +155,56 @@ impl Mosh {
             container_mgr,
             container_envs: BTreeMap::new(),
             driver_mgr,
+            dde_envs: BTreeMap::new(),
             ghost,
             loopback,
             boot_log,
             tick: 0,
             shutdown_requested: false,
+            reboot_requested: false,
             net_device,
             tcp_stack,
+            sshd,
             dman,
+            dispatch_fn,
+        }
+    }
+
+    /// Process pending MPMC hardware requests (cooperative dispatch).
+    fn dispatch_pending(&self) {
+        if let Some(f) = self.dispatch_fn {
+            while f() {}
         }
     }
 
     /// Main entry point: per-TTY login loop with F1-F8 switching.
-    pub fn run(&mut self) {
+    /// Returns ShutdownAction if shutdown/reboot was requested.
+    pub fn run(&mut self) -> Option<ShutdownAction> {
         loop {
+            if self.shutdown_requested {
+                return Some(if self.reboot_requested {
+                    ShutdownAction::Reboot
+                } else {
+                    ShutdownAction::PowerOff
+                });
+            }
+
             let session = &self.sessions[self.active_tty];
             if session.logged_in {
                 // Resume shell on this TTY
                 self.shell_loop();
             } else {
+                // Auto-login if default user (root) has empty password
+                if self.login.privmgr().has_empty_password("root") {
+                    let session = &mut self.sessions[self.active_tty];
+                    session.logged_in = true;
+                    session.uid = UID_ROOT;
+                    session.gid = GID_ROOT;
+                    session.username = String::from("root");
+                    self.tty.clear();
+                    continue;
+                }
+
                 // Login prompt on this TTY
                 self.tty.clear();
                 self.tty.write_line(&format!("\x1b[1;36mMophere OS 0.1.0\x1b[0m — tty{}", self.active_tty + 1));
@@ -254,12 +303,28 @@ impl Mosh {
         self.tty.write_line("Type '\x1b[1mhelp\x1b[0m' for available commands.");
         self.tty.write_line("");
 
+        // Load history from file
+        let home = self.sessions[self.active_tty].env.get("HOME").cloned().unwrap_or_else(|| String::from("/root"));
+        let hist_path = format!("{}/.mosh_history", home);
+        if let Ok(data) = self.vfs.read_file(&hist_path) {
+            if let Ok(text) = core::str::from_utf8(&data) {
+                for line in text.lines() {
+                    if !line.is_empty() {
+                        self.sessions[self.active_tty].history.push(String::from(line));
+                    }
+                }
+            }
+        }
+
         // Source /etc/profile if it exists
         if self.vfs.read_file("/etc/profile").is_ok() {
             self.cmd_source(&["/etc/profile"]);
         }
 
         while self.running {
+            // Cooperative MPMC dispatch between commands
+            self.dispatch_pending();
+
             let sigil = if self.sessions[self.active_tty].uid == UID_ROOT { "#" } else { "$" };
             let prompt = format!("\x1b[1;32m{}@mophere\x1b[0m:\x1b[1;34m{}\x1b[0m {} ", self.sessions[self.active_tty].username, self.sessions[self.active_tty].cwd, sigil);
             self.tty.write_str(&prompt);
@@ -301,9 +366,26 @@ impl Mosh {
             }
 
             if self.shutdown_requested {
+                self.save_history();
                 return;
             }
         }
+        self.save_history();
+    }
+
+    /// Save command history to ~/.mosh_history
+    fn save_history(&self) {
+        let home = self.sessions[self.active_tty].env.get("HOME").cloned().unwrap_or_else(|| String::from("/root"));
+        let hist_path = format!("{}/.mosh_history", home);
+        // Keep last 500 entries
+        let history = &self.sessions[self.active_tty].history;
+        let start = if history.len() > 500 { history.len() - 500 } else { 0 };
+        let mut content = String::new();
+        for line in &history[start..] {
+            content.push_str(line);
+            content.push('\n');
+        }
+        let _ = self.vfs.write_file(&hist_path, content.as_bytes());
     }
 
     /// Expand $VAR references in a line
@@ -481,6 +563,16 @@ impl Mosh {
         }
     }
 
+    /// Check if a dman service is running; print error if not.
+    fn require_service(&self, name: &str) -> bool {
+        if self.dman.is_running(name) {
+            return true;
+        }
+        self.tty.write_line(&format!("\x1b[31merror: service '{}' is not running\x1b[0m", name));
+        self.tty.write_line(&format!("  hint: pherectl start {}", name));
+        false
+    }
+
     fn execute(&mut self, line: &str) {
         // Check for output redirection on the command itself
         let (line, redir) = parse_redirection(line);
@@ -503,19 +595,18 @@ impl Mosh {
             "exit" | "quit" | "logout" => self.running = false,
             "cd" => self.cmd_cd(args),
             "pwd" => self.tty.write_line(&self.sessions[self.active_tty].cwd),
-            "ls" => self.cmd_ls(args),
-            "cat" => self.cmd_cat(args),
-            "mkdir" => self.cmd_mkdir(args),
-            "touch" => self.cmd_touch(args),
-            "rm" => self.cmd_rm(args),
-            "write" => self.cmd_write(args),
+            "ls" => { if self.require_service("fsdriver.k") { self.cmd_ls(args) } }
+            "cat" => { if self.require_service("fsdriver.k") { self.cmd_cat(args) } }
+            "mkdir" => { if self.require_service("fsdriver.k") { self.cmd_mkdir(args) } }
+            "touch" => { if self.require_service("fsdriver.k") { self.cmd_touch(args) } }
+            "rm" => { if self.require_service("fsdriver.k") { self.cmd_rm(args) } }
+            "write" => { if self.require_service("fsdriver.k") { self.cmd_write(args) } }
             "echo" => self.cmd_echo(args),
             "env" => self.cmd_env(),
             "export" => self.cmd_export(args),
             "history" => self.cmd_history(),
             "clear" => self.tty.clear(),
             "stat" => self.cmd_stat(args),
-            "grep" => self.cmd_grep(args),
             "mpkg" => self.cmd_mpkg(args),
             "mount" => self.cmd_mount(),
             "uname" => self.tty.write_line("Mophere OS 0.1.0 x86_64"),
@@ -532,7 +623,8 @@ impl Mosh {
             "driver" => self.cmd_driver(args),
             // Phase 3 commands
             "ghost" => self.cmd_ghost(args),
-            "net" => self.cmd_net(args),
+            "sshd" => self.cmd_sshd(),
+            "net" => { if self.require_service("netstack.k") { self.cmd_net(args) } }
             "ps" => self.cmd_ps(),
             "service" => self.cmd_service(args),
             "uptime" => self.cmd_uptime(),
@@ -543,11 +635,15 @@ impl Mosh {
             "shutdown" | "poweroff" => self.cmd_shutdown(),
             "reboot" => self.cmd_reboot(),
             // Phase 4: Networking + system info
-            "dhcp" => self.cmd_dhcp(),
-            "ifconfig" | "ip" => self.cmd_ifconfig(),
-            "wget" | "curl" => self.cmd_wget(args),
-            "ping" => self.cmd_ping(args),
-            "neofetch" => self.cmd_neofetch(),
+            "dhcp" => { if self.require_service("netstack.k") { self.cmd_dhcp() } }
+            "ifconfig" | "ip" => { if self.require_service("netstack.k") { self.cmd_ifconfig() } }
+            "cp" => { if self.require_service("fsdriver.k") { self.cmd_cp(args) } }
+            "mv" => { if self.require_service("fsdriver.k") { self.cmd_mv(args) } }
+            "ln" => { if self.require_service("fsdriver.k") { self.cmd_ln(args) } }
+            "date" => self.tty.write_line("1970-01-01 (no RTC)"),
+            "which" => self.cmd_which(args),
+            "true" => {}
+            "false" => {}
             // Phase 5: dman service manager
             "pherectl" => self.cmd_pherectl(args),
             "syslogctl" => self.cmd_syslogctl(args),
@@ -575,7 +671,7 @@ impl Mosh {
         self.tty.write_line("  history       Show command history");
         self.tty.write_line("  clear         Clear screen");
         self.tty.write_line("  uname         System information");
-        self.tty.write_line("  tty           Show current TTY (F1-F8 to switch)");
+        self.tty.write_line("  tty           Show current TTY (Ctrl+Alt+F1-F8)");
         self.tty.write_line("  source <file> Execute commands from file");
         self.tty.write_line("");
         self.tty.write_line("Filesystem:");
@@ -583,8 +679,13 @@ impl Mosh {
         self.tty.write_line("  cat <file>    Read file");
         self.tty.write_line("  mkdir <dir>   Create directory");
         self.tty.write_line("  touch <file>  Create empty file");
-        self.tty.write_line("  rm <path>     Remove file/directory");
+        self.tty.write_line("  rm [-rf] <p>  Remove file/directory");
+        self.tty.write_line("  cp <s> <d>    Copy file");
+        self.tty.write_line("  mv <s> <d>    Move/rename file");
         self.tty.write_line("  write <f> <t> Write text to file");
+        self.tty.write_line("  head [-n] <f> Show first N lines");
+        self.tty.write_line("  tail [-n] <f> Show last N lines");
+        self.tty.write_line("  wc <file>     Line/word/byte count");
         self.tty.write_line("  stat <path>   File information");
         self.tty.write_line("  grep <p> <f>  Search pattern in file");
         self.tty.write_line("  mount         Show mount table");
@@ -614,6 +715,8 @@ impl Mosh {
         self.tty.write_line("  ghost check <pkg>  Check package trust");
         self.tty.write_line("");
         self.tty.write_line("Network:");
+        self.tty.write_line("  nslookup <host>    DNS lookup");
+        self.tty.write_line("  hostname [name]    Get/set hostname");
         self.tty.write_line("  net status         Network stack info");
         self.tty.write_line("  net sockets        List active sockets");
         self.tty.write_line("  net listen <port>  Listen on port");
@@ -666,6 +769,7 @@ impl Mosh {
         match self.vfs.readdir(&path) {
             Ok(entries) => {
                 if entries.is_empty() {
+                    self.tty.write_line("(empty)");
                     return;
                 }
                 for entry in &entries {
@@ -734,16 +838,62 @@ impl Mosh {
     }
 
     fn cmd_rm(&self, args: &[&str]) {
-        let path = match args.first() {
-            Some(&p) => self.resolve_path(p),
-            None => {
-                self.tty.write_line("rm: missing operand");
-                return;
+        let mut recursive = false;
+        let mut force = false;
+        let mut paths: Vec<&str> = Vec::new();
+        for &a in args {
+            if a.starts_with('-') && a.len() > 1 && a.as_bytes()[1] != b'/' {
+                for c in a[1..].bytes() {
+                    match c {
+                        b'r' | b'R' => recursive = true,
+                        b'f' => force = true,
+                        _ => {}
+                    }
+                }
+            } else {
+                paths.push(a);
             }
-        };
+        }
+        if paths.is_empty() {
+            if !force { self.tty.write_line("rm: missing operand"); }
+            return;
+        }
+        for p in paths {
+            let path = self.resolve_path(p);
+            if recursive {
+                self.rm_recursive(&path, force);
+            } else if let Err(e) = self.vfs.unlink(&path) {
+                if !force { self.tty.write_line(&format!("rm: {}: {:?}", p, e)); }
+            }
+        }
+    }
 
-        if let Err(e) = self.vfs.unlink(&path) {
-            self.tty.write_line(&format!("rm: {:?}", e));
+    fn rm_recursive(&self, path: &str, force: bool) {
+        match self.vfs.readdir(path) {
+            Ok(entries) => {
+                for entry in entries {
+                    let child = if path == "/" {
+                        format!("/{}", entry.name)
+                    } else {
+                        format!("{}/{}", path, entry.name)
+                    };
+                    if entry.is_dir {
+                        self.rm_recursive(&child, force);
+                    } else if let Err(e) = self.vfs.unlink(&child) {
+                        if !force { self.tty.write_line(&format!("rm: {}: {:?}", child, e)); }
+                    }
+                }
+                // Remove the now-empty directory itself
+                if let Err(e) = self.vfs.unlink(path) {
+                    if !force { self.tty.write_line(&format!("rm: {}: {:?}", path, e)); }
+                }
+            }
+            Err(_) => {
+                // Not a directory — try as file
+                if let Err(e) = self.vfs.unlink(path) {
+                    if !force { self.tty.write_line(&format!("rm: {}: {:?}", path, e)); }
+                }
+            }
         }
     }
 
@@ -851,7 +1001,10 @@ impl Mosh {
             self.tty.write_line("mpkg: missing operation");
             self.tty.write_line("  -S <pkg>  Install    -R <pkg>  Remove");
             self.tty.write_line("  -Ss <kw>  Search     -Qs       List installed");
-            self.tty.write_line("  -Qi <pkg> Info       -Syu      System upgrade");
+            self.tty.write_line("  -Qi <pkg> Local info  -Si <pkg> Remote info");
+            self.tty.write_line("  -Sy       Sync DB    -Su       Upgrade");
+            self.tty.write_line("  -Syu      Sync+upgrade -Sc     Clean cache");
+            self.tty.write_line("  -Ql <pkg> List files -Qo <path> File owner");
             self.tty.write_line("  --snapshot create|list|restore");
             return;
         }
@@ -889,8 +1042,8 @@ impl Mosh {
                 } else {
                     for pkg in &results {
                         self.tty.write_line(&format!(
-                            "{} {} — {}",
-                            pkg.name, pkg.version, pkg.description
+                            "\x1b[1;35m{}\x1b[0m/\x1b[1m{}\x1b[0m {} — {}",
+                            pkg.repo, pkg.name, pkg.version, pkg.description
                         ));
                     }
                 }
@@ -911,6 +1064,7 @@ impl Mosh {
                         Some(pkg) => {
                             self.tty.write_line(&format!("Name      : {}", pkg.name));
                             self.tty.write_line(&format!("Version   : {}", pkg.version));
+                            self.tty.write_line(&format!("Repository: {}", pkg.repo));
                             self.tty.write_line(&format!("Desc      : {}", pkg.description));
                         }
                         None => self.tty.write_line("mpkg: package not found"),
@@ -962,6 +1116,93 @@ impl Mosh {
                 } else {
                     self.tty.write_line("   (no network or sync failed — using local database)");
                 }
+            }
+            "-Si" => {
+                if let Some(&name) = args.get(1) {
+                    // Fetch remote package info from cloud
+                    let repo_ip = self.get_repo_ip();
+                    let repo_port = self.get_repo_port();
+                    let repo_host = self.get_repo_host();
+                    let path = format!("/api/v1/packages/{}", name);
+                    let fetched = match (&mut self.net_device, &mut self.tcp_stack) {
+                        (Some(d), Some(s)) if s.is_configured() => {
+                            match s.http_get(d.as_mut(), repo_ip, repo_port, &path, &repo_host) {
+                                Ok((200, body)) => core::str::from_utf8(&body).ok().map(|s| s.to_string()),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(json) = fetched {
+                        let n = json_extract_str(&json, "name").unwrap_or_default();
+                        let v = json_extract_str(&json, "version").unwrap_or_default();
+                        let d = json_extract_str(&json, "description").unwrap_or_default();
+                        let c = json_extract_str(&json, "category").unwrap_or_default();
+                        self.tty.write_line(&format!("Repository: cloud"));
+                        self.tty.write_line(&format!("Name      : {}", n));
+                        self.tty.write_line(&format!("Version   : {}", v));
+                        self.tty.write_line(&format!("Desc      : {}", d));
+                        self.tty.write_line(&format!("Category  : {}", c));
+                    } else {
+                        // Fallback to local
+                        match Mpkg::info(&self.registry, name) {
+                            Some(pkg) => {
+                                self.tty.write_line(&format!("Repository: {}", pkg.repo));
+                                self.tty.write_line(&format!("Name      : {}", pkg.name));
+                                self.tty.write_line(&format!("Version   : {}", pkg.version));
+                                self.tty.write_line(&format!("Desc      : {}", pkg.description));
+                            }
+                            None => self.tty.write_line("mpkg: package not found"),
+                        }
+                    }
+                } else {
+                    self.tty.write_line("mpkg -Si: missing package name");
+                }
+            }
+            "-Su" => {
+                let installed = Mpkg::list_installed(&self.registry);
+                self.tty.write_line(&format!("   {} packages installed", installed.len()));
+                let upgrades = Mpkg::check_upgrades(&self.registry);
+                if upgrades.is_empty() {
+                    self.tty.write_line("\x1b[1;32m there is nothing to do\x1b[0m");
+                } else {
+                    for (name, old_ver, new_ver) in &upgrades {
+                        self.tty.write_line(&format!("  {} {} -> {}", name, old_ver, new_ver));
+                    }
+                    let count = Mpkg::upgrade_all(&self.registry);
+                    self.tty.write_line(&format!(":: {} packages upgraded", count));
+                }
+            }
+            "-Ql" => {
+                if let Some(&name) = args.get(1) {
+                    match Mpkg::list_files(&self.vfs, &self.registry, name) {
+                        Ok(files) => {
+                            if files.is_empty() {
+                                self.tty.write_line(&format!("{}: no files", name));
+                            } else {
+                                for f in &files { self.tty.write_line(f); }
+                            }
+                        }
+                        Err(_) => self.tty.write_line("mpkg: package not found"),
+                    }
+                } else {
+                    self.tty.write_line("mpkg -Ql: missing package name");
+                }
+            }
+            "-Qo" => {
+                if let Some(&path) = args.get(1) {
+                    let resolved = self.resolve_path(path);
+                    match Mpkg::file_owner(&self.vfs, &self.registry, &resolved) {
+                        Some(owner) => self.tty.write_line(&format!("{} is owned by {}", resolved, owner)),
+                        None => self.tty.write_line(&format!("error: No package owns {}", resolved)),
+                    }
+                } else {
+                    self.tty.write_line("mpkg -Qo: missing file path");
+                }
+            }
+            "-Sc" => {
+                let cleaned = Mpkg::clean_cache(&self.registry);
+                self.tty.write_line(&format!("Packages removed: {}", cleaned));
             }
             "-Syu" => {
                 self.tty.write_line("\x1b[1;34m::\x1b[0m Synchronizing package databases...");
@@ -1075,14 +1316,14 @@ impl Mosh {
 
     fn get_repo_port(&self) -> u16 {
         if let Ok(RegistryData::String(s)) = self.registry.get(b"/config/repo/port") {
-            s.parse().unwrap_or(8787)
-        } else { 8787 }
+            s.parse().unwrap_or(8788)
+        } else { 8788 }
     }
 
     fn get_repo_host(&self) -> String {
         if let Ok(RegistryData::String(s)) = self.registry.get(b"/config/repo/host") {
             s
-        } else { String::from("ghost.mophere.dev") }
+        } else { String::from("ghost-authority.rand0mk4cas.workers.dev") }
     }
 
     fn cmd_id(&self) {
@@ -1844,6 +2085,16 @@ impl Mosh {
                     Ok(()) => {
                         // Auto-start after bind
                         let _ = self.driver_mgr.start_driver(drv_id);
+
+                        // Initialize DDE environment for Linux drivers
+                        if let Some(drv) = self.driver_mgr.get_driver(drv_id) {
+                            if drv.origin == DriverOrigin::LinuxDde {
+                                let env = crate::compat::dde::DdeEnvironment::new(drv.name.clone());
+                                self.tty.write_line(&format!("  [DDE] initializing {} driver", drv.name));
+                                self.dde_envs.insert(drv_id, env);
+                            }
+                        }
+
                         self.tty.write_line(&format!("driver {} bound to device {} (running)", drv_id, dev_id));
                     }
                     Err(e) => self.tty.write_line(&format!("driver bind: {:?}", e)),
@@ -1856,6 +2107,12 @@ impl Mosh {
                 };
                 // Stop first, then unbind
                 let _ = self.driver_mgr.stop_driver(drv_id);
+
+                // Cleanup DDE environment if exists
+                if let Some(mut env) = self.dde_envs.remove(&drv_id) {
+                    env.teardown();
+                }
+
                 match self.driver_mgr.unbind_driver(drv_id) {
                     Ok(()) => self.tty.write_line(&format!("driver {} unbound", drv_id)),
                     Err(e) => self.tty.write_line(&format!("driver unbind: {:?}", e)),
@@ -1890,6 +2147,16 @@ impl Mosh {
                         if let Some(dev) = drv.bound_device {
                             self.tty.write_line(&format!("  Device:  {}", dev));
                         }
+
+                        // Show DDE environment stats if exists
+                        if let Some(env) = self.dde_envs.get(&drv_id) {
+                            self.tty.write_line("  DDE Runtime:");
+                            self.tty.write_line(&format!("    kmalloc: {} allocs ({} bytes)",
+                                env.kmalloc_count(), env.kmalloc_bytes()));
+                            self.tty.write_line(&format!("    iomap:   {} mappings", env.iomap_count()));
+                            self.tty.write_line(&format!("    DMA:     {} buffers", env.dma_alloc_count()));
+                            self.tty.write_line(&format!("    IRQ:     {} handlers", env.irq_count()));
+                        }
                     }
                     None => self.tty.write_line("driver info: not found"),
                 }
@@ -1908,6 +2175,15 @@ impl Mosh {
                                 .unwrap_or_default();
                             if self.driver_mgr.bind_driver(drv_id, dev_id).is_ok() {
                                 let _ = self.driver_mgr.start_driver(drv_id);
+
+                                // Initialize DDE environment for Linux drivers
+                                if let Some(drv) = self.driver_mgr.get_driver(drv_id) {
+                                    if drv.origin == DriverOrigin::LinuxDde {
+                                        let env = crate::compat::dde::DdeEnvironment::new(name.clone());
+                                        self.dde_envs.insert(drv_id, env);
+                                    }
+                                }
+
                                 self.tty.write_line(&format!(
                                     "  {} -> {} (bound & running)", dev_name, name
                                 ));
@@ -1971,7 +2247,40 @@ impl Mosh {
                 self.tty.write_line(&format!("  tofu cache: {} entries", self.ghost.tofu().count()));
             }
             "sync" => {
-                self.ghost.sync_from_registry(&self.registry);
+                // Try HTTP sync from cloud first
+                let mut http_ok = false;
+                let cloud_url = self.ghost.cloud_url().to_string();
+                if !cloud_url.is_empty() {
+                    let repo_ip = self.get_repo_ip();
+                    let repo_port = self.get_repo_port();
+                    let repo_host = self.get_repo_host();
+                    if let (Some(d), Some(s)) = (&mut self.net_device, &mut self.tcp_stack) {
+                        if s.is_configured() {
+                            self.tty.write_line("ghost: syncing from cloud...");
+                            match s.http_get(d.as_mut(), repo_ip, repo_port, "/api/v1/revocations", &repo_host) {
+                                Ok((200, body)) => {
+                                    match self.ghost.sync_from_http(&body) {
+                                        Ok(count) => {
+                                            self.tty.write_line(&format!("ghost: {} revocations from cloud", count));
+                                            http_ok = true;
+                                        }
+                                        Err(e) => self.tty.write_line(&format!("ghost: parse error: {}", e)),
+                                    }
+                                }
+                                Ok((status, _)) => {
+                                    self.tty.write_line(&format!("ghost: cloud returned HTTP {}", status));
+                                }
+                                Err(e) => {
+                                    self.tty.write_line(&format!("ghost: network error: {}", e));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !http_ok {
+                    // Fallback to registry sync
+                    self.ghost.sync_from_registry(&self.registry);
+                }
                 self.tty.write_line(&format!("synced: {} revocations cached", self.ghost.cache_count()));
             }
             "check" => {
@@ -2001,6 +2310,13 @@ impl Mosh {
             }
             _ => self.tty.write_line(&format!("ghost: unknown subcommand '{}'", args[0])),
         }
+    }
+
+    fn cmd_sshd(&mut self) {
+        self.tty.write_line(&format!("sshd: listening on port {}", self.sshd.config().port));
+        self.tty.write_line(&format!("  host fingerprint: {}", self.sshd.host_fingerprint()));
+        self.tty.write_line(&format!("  active sessions:  {}", self.sshd.session_count()));
+        self.tty.write_line(&format!("  protocol:         MSH-2.0 (Ed25519 + X25519 + BLAKE3-XOF)"));
     }
 
     // ── Phase 3: Network ────────────────────────────────────────────
@@ -2285,29 +2601,58 @@ impl Mosh {
 
     // ── Phase 3: Power Management ───────────────────────────────────
 
+    /// Broadcast a message to all TTYs
+    fn broadcast(&self, msg: &str) {
+        // Write to all TTY buffers by temporarily switching active TTY
+        let current = self.tty.active_tty();
+        for i in 0..NUM_TTYS {
+            if i != current {
+                self.tty.switch_tty(i);
+                self.tty.write_line("");
+                self.tty.write_line(msg);
+            }
+        }
+        // Switch back to current TTY
+        self.tty.switch_tty(current);
+        // Also write to current TTY
+        self.tty.write_line(msg);
+    }
+
     fn cmd_shutdown(&mut self) {
-        self.tty.write_line("Shutting down...");
+        self.broadcast("\x1b[1;31m*** SYSTEM SHUTDOWN ***\x1b[0m");
+        self.tty.write_line("Stopping services...");
         // Stop all containers
         let ids = self.container_mgr.list_containers();
         for id in &ids {
             let _ = self.container_mgr.stop_container(*id);
         }
-        self.tty.write_line("  containers stopped");
-        self.tty.write_line("  services unregistered");
+        // Stop all dman services
+        let svc_names: Vec<String> = self.dman.list().iter().map(|s| s.name.clone()).collect();
+        for name in &svc_names {
+            let _ = self.dman.stop(name);
+        }
+        self.tty.write_line("  services stopped");
         self.tty.write_line("  ACPI S5 — power off");
         self.running = false;
         self.shutdown_requested = true;
+        self.reboot_requested = false;
     }
 
     fn cmd_reboot(&mut self) {
-        self.tty.write_line("Rebooting...");
+        self.broadcast("\x1b[1;33m*** SYSTEM REBOOT ***\x1b[0m");
+        self.tty.write_line("Stopping services...");
         let ids = self.container_mgr.list_containers();
         for id in &ids {
             let _ = self.container_mgr.stop_container(*id);
         }
+        let svc_names: Vec<String> = self.dman.list().iter().map(|s| s.name.clone()).collect();
+        for name in &svc_names {
+            let _ = self.dman.stop(name);
+        }
         self.tty.write_line("  ACPI reset");
         self.running = false;
         self.shutdown_requested = true;
+        self.reboot_requested = true;
     }
 
     // ── Phase 4: Networking + System Info ─────────────────────────────
@@ -2454,6 +2799,326 @@ impl Mosh {
             self.tty.write_line("ping: network not configured (run dhcp first)");
         } else {
             self.tty.write_line("ping: no network device available");
+        }
+    }
+
+    fn cmd_nslookup(&mut self, args: &[&str]) {
+        let hostname = match args.first() {
+            Some(&h) => h,
+            None => { self.tty.write_line("usage: nslookup <hostname>"); return; }
+        };
+        let (dev, stack) = match (&mut self.net_device, &mut self.tcp_stack) {
+            (Some(d), Some(s)) => (d, s),
+            _ => { self.tty.write_line("nslookup: no network device"); return; }
+        };
+        if !stack.is_configured() {
+            self.tty.write_line("nslookup: network not configured (run dhcp first)");
+            return;
+        }
+        self.tty.write_line(&format!("Server:  (system DNS)"));
+        self.tty.write_line(&format!("Name:    {}", hostname));
+        match stack.dns_resolve(dev.as_mut(), hostname) {
+            Ok(ip) => self.tty.write_line(&format!("Address: {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])),
+            Err(e) => self.tty.write_line(&format!("** server can't find {}: {}", hostname, e)),
+        }
+    }
+
+    fn cmd_cp(&self, args: &[&str]) {
+        if args.len() < 2 { self.tty.write_line("usage: cp <src> <dst>"); return; }
+        let src = self.resolve_path(args[0]);
+        let dst = self.resolve_path(args[1]);
+        match self.vfs.read_file(&src) {
+            Ok(data) => if let Err(e) = self.vfs.write_file(&dst, &data) {
+                self.tty.write_line(&format!("cp: {:?}", e));
+            },
+            Err(e) => self.tty.write_line(&format!("cp: {:?}", e)),
+        }
+    }
+
+    fn cmd_mv(&self, args: &[&str]) {
+        if args.len() < 2 { self.tty.write_line("usage: mv <src> <dst>"); return; }
+        let src = self.resolve_path(args[0]);
+        let dst = self.resolve_path(args[1]);
+        match self.vfs.read_file(&src) {
+            Ok(data) => {
+                if let Err(e) = self.vfs.write_file(&dst, &data) {
+                    self.tty.write_line(&format!("mv: {:?}", e));
+                    return;
+                }
+                let _ = self.vfs.unlink(&src);
+            }
+            Err(e) => self.tty.write_line(&format!("mv: {:?}", e)),
+        }
+    }
+
+    fn cmd_ln(&self, args: &[&str]) {
+        if args.len() < 2 { self.tty.write_line("usage: ln [-s] <target> <link>"); return; }
+        // ln -s is treated same as ln (no real symlinks in RamFs, just copy)
+        let (target, link) = if args[0] == "-s" {
+            if args.len() < 3 { self.tty.write_line("usage: ln -s <target> <link>"); return; }
+            (args[1], args[2])
+        } else {
+            (args[0], args[1])
+        };
+        let src = self.resolve_path(target);
+        let dst = self.resolve_path(link);
+        match self.vfs.read_file(&src) {
+            Ok(data) => if let Err(e) = self.vfs.write_file(&dst, &data) {
+                self.tty.write_line(&format!("ln: {:?}", e));
+            },
+            Err(e) => self.tty.write_line(&format!("ln: {:?}", e)),
+        }
+    }
+
+    fn cmd_vi(&mut self, args: &[&str]) {
+        if args.is_empty() {
+            self.tty.write_line("usage: vi <file>");
+            return;
+        }
+        let path = self.resolve_path(args[0]);
+        let mut lines: Vec<String> = match self.vfs.read_file(&path) {
+            Ok(data) => {
+                let text = core::str::from_utf8(&data).unwrap_or("");
+                text.lines().map(|l| String::from(l)).collect()
+            }
+            Err(_) => Vec::new(),
+        };
+        if lines.is_empty() { lines.push(String::new()); }
+
+        self.tty.write_line(&format!("\"{}\" {} lines", args[0], lines.len()));
+        self.tty.write_line("commands: [n]p print, [n]i insert, [n]d delete, [n]c change, w save, q quit, wq save+quit");
+
+        let mut dirty = false;
+        loop {
+            self.tty.write_str(":");
+            let cmd = self.tty.read_line();
+            let cmd = cmd.trim();
+            if cmd.is_empty() { continue; }
+
+            // Parse optional line number prefix
+            let (num_str, op) = {
+                let bytes = cmd.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
+                (&cmd[..i], &cmd[i..])
+            };
+            let line_num: Option<usize> = if num_str.is_empty() { None }
+                else { num_str.parse::<usize>().ok() };
+
+            match op {
+                "q" => {
+                    if dirty {
+                        self.tty.write_line("unsaved changes (use q! to force, w to save)");
+                    } else { break; }
+                }
+                "q!" => break,
+                "w" => {
+                    let content: String = lines.join("\n");
+                    match self.vfs.write_file(&path, content.as_bytes()) {
+                        Ok(()) => {
+                            self.tty.write_line(&format!("\"{}\" {} lines written", args[0], lines.len()));
+                            dirty = false;
+                        }
+                        Err(e) => self.tty.write_line(&format!("write error: {:?}", e)),
+                    }
+                }
+                "wq" => {
+                    let content: String = lines.join("\n");
+                    match self.vfs.write_file(&path, content.as_bytes()) {
+                        Ok(()) => {
+                            self.tty.write_line(&format!("\"{}\" {} lines written", args[0], lines.len()));
+                        }
+                        Err(e) => self.tty.write_line(&format!("write error: {:?}", e)),
+                    }
+                    break;
+                }
+                "p" | "," | "%" => {
+                    // Print lines
+                    let (start, end) = if op == "%" || op == "," {
+                        (0, lines.len())
+                    } else if let Some(n) = line_num {
+                        let idx = n.saturating_sub(1).min(lines.len().saturating_sub(1));
+                        (idx, idx + 1)
+                    } else {
+                        (0, lines.len())
+                    };
+                    for i in start..end {
+                        self.tty.write_line(&format!("{:>4}  {}", i + 1, lines[i]));
+                    }
+                }
+                "i" => {
+                    let idx = line_num.map(|n| n.saturating_sub(1)).unwrap_or(lines.len());
+                    let idx = idx.min(lines.len());
+                    self.tty.write_line("(enter text, '.' on a line by itself to finish)");
+                    loop {
+                        let text = self.tty.read_line();
+                        if text.trim() == "." { break; }
+                        lines.insert(idx.min(lines.len()), text);
+                        dirty = true;
+                    }
+                }
+                "d" => {
+                    if let Some(n) = line_num {
+                        let idx = n.saturating_sub(1);
+                        if idx < lines.len() {
+                            lines.remove(idx);
+                            if lines.is_empty() { lines.push(String::new()); }
+                            dirty = true;
+                        } else {
+                            self.tty.write_line("line out of range");
+                        }
+                    } else {
+                        self.tty.write_line("usage: <n>d to delete line n");
+                    }
+                }
+                "c" => {
+                    if let Some(n) = line_num {
+                        let idx = n.saturating_sub(1);
+                        if idx < lines.len() {
+                            self.tty.write_str(&format!("{}> ", n));
+                            let text = self.tty.read_line();
+                            lines[idx] = text;
+                            dirty = true;
+                        } else {
+                            self.tty.write_line("line out of range");
+                        }
+                    } else {
+                        self.tty.write_line("usage: <n>c to change line n");
+                    }
+                }
+                "a" => {
+                    self.tty.write_line("(enter text, '.' on a line by itself to finish)");
+                    loop {
+                        let text = self.tty.read_line();
+                        if text.trim() == "." { break; }
+                        lines.push(text);
+                        dirty = true;
+                    }
+                }
+                _ => self.tty.write_line("? (p=print i=insert d=delete c=change a=append w=save q=quit)"),
+            }
+        }
+    }
+
+    fn cmd_head(&self, args: &[&str]) {
+        let mut n: usize = 10;
+        let mut file = None;
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "-n" && i + 1 < args.len() {
+                n = args[i + 1].parse().unwrap_or(10);
+                i += 2;
+            } else { file = Some(args[i]); i += 1; }
+        }
+        let path = match file {
+            Some(f) => self.resolve_path(f),
+            None => { self.tty.write_line("usage: head [-n N] <file>"); return; }
+        };
+        match self.vfs.read_file(&path) {
+            Ok(data) => {
+                let text = String::from_utf8_lossy(&data);
+                for line in text.lines().take(n) { self.tty.write_line(line); }
+            }
+            Err(e) => self.tty.write_line(&format!("head: {:?}", e)),
+        }
+    }
+
+    fn cmd_tail(&self, args: &[&str]) {
+        let mut n: usize = 10;
+        let mut file = None;
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "-n" && i + 1 < args.len() {
+                n = args[i + 1].parse().unwrap_or(10);
+                i += 2;
+            } else { file = Some(args[i]); i += 1; }
+        }
+        let path = match file {
+            Some(f) => self.resolve_path(f),
+            None => { self.tty.write_line("usage: tail [-n N] <file>"); return; }
+        };
+        match self.vfs.read_file(&path) {
+            Ok(data) => {
+                let text = String::from_utf8_lossy(&data);
+                let lines: Vec<&str> = text.lines().collect();
+                let start = lines.len().saturating_sub(n);
+                for line in &lines[start..] { self.tty.write_line(line); }
+            }
+            Err(e) => self.tty.write_line(&format!("tail: {:?}", e)),
+        }
+    }
+
+    fn cmd_wc(&self, args: &[&str]) {
+        let path = match args.first() {
+            Some(&f) => self.resolve_path(f),
+            None => { self.tty.write_line("usage: wc <file>"); return; }
+        };
+        match self.vfs.read_file(&path) {
+            Ok(data) => {
+                let text = String::from_utf8_lossy(&data);
+                let lines = text.lines().count();
+                let words = text.split_whitespace().count();
+                self.tty.write_line(&format!("  {} {} {} {}", lines, words, data.len(), args[0]));
+            }
+            Err(e) => self.tty.write_line(&format!("wc: {:?}", e)),
+        }
+    }
+
+    fn cmd_hostname(&self, args: &[&str]) {
+        if let Some(&new_name) = args.first() {
+            let _ = self.vfs.write_file("/etc/hostname", new_name.as_bytes());
+        } else {
+            match self.vfs.read_file("/etc/hostname") {
+                Ok(data) => self.tty.write_line(core::str::from_utf8(&data).unwrap_or("mophere")),
+                Err(_) => self.tty.write_line("mophere"),
+            }
+        }
+    }
+
+    fn cmd_which(&self, args: &[&str]) {
+        let name = match args.first() {
+            Some(&n) => n,
+            None => { self.tty.write_line("usage: which <command>"); return; }
+        };
+        let builtins = [
+            "help","exit","cd","pwd","ls","cat","mkdir","touch","rm","write","echo",
+            "env","export","history","clear","stat","grep","mpkg","mount","uname",
+            "whoami","id","su","sudo","chmod","chown","useradd","passwd","podctl",
+            "tty","driver","ghost","net","ps","service","uptime","free","lspci",
+            "dmesg","source","shutdown","reboot","dhcp","ifconfig","ip","wget","curl",
+            "ping","nslookup","dig","host","neofetch","cp","mv","head","tail","wc",
+            "hostname","date","which","true","false","basename","dirname","pherectl","syslogctl",
+        ];
+        if builtins.contains(&name) {
+            self.tty.write_line(&format!("{}: shell built-in command", name));
+            return;
+        }
+        // Check PATH
+        let path_dirs = self.sessions[self.active_tty].env.get("PATH")
+            .cloned().unwrap_or_else(|| String::from("/bin"));
+        for dir in path_dirs.split(':') {
+            let full = format!("{}/{}", dir, name);
+            if self.vfs.stat(&full).is_ok() {
+                self.tty.write_line(&full);
+                return;
+            }
+        }
+        self.tty.write_line(&format!("{} not found", name));
+    }
+
+    fn cmd_basename(&self, args: &[&str]) {
+        if let Some(&p) = args.first() {
+            let name = p.rsplit('/').next().unwrap_or(p);
+            self.tty.write_line(name);
+        }
+    }
+
+    fn cmd_dirname(&self, args: &[&str]) {
+        if let Some(&p) = args.first() {
+            if let Some(pos) = p.rfind('/') {
+                if pos == 0 { self.tty.write_line("/"); }
+                else { self.tty.write_line(&p[..pos]); }
+            } else { self.tty.write_line("."); }
         }
     }
 
@@ -2690,14 +3355,12 @@ impl Mosh {
         self.tty.write_line(&format!("-- {} entries shown --", logs.len()));
     }
 
-    fn try_path_exec(&mut self, cmd: &str, _args: &[&str]) -> bool {
-        // Get PATH from current session env
+    fn try_path_exec(&mut self, cmd: &str, args: &[&str]) -> bool {
         let path_val = match self.sessions[self.active_tty].env.get("PATH") {
             Some(p) => p.clone(),
             None => return false,
         };
 
-        // Search each PATH directory for the command
         for dir in path_val.split(':') {
             let script_path = if dir.ends_with('/') {
                 format!("{}{}", dir, cmd)
@@ -2705,17 +3368,24 @@ impl Mosh {
                 format!("{}/{}", dir, cmd)
             };
 
-            // Try exact name first, then with .sh extension
             for candidate in &[script_path.clone(), format!("{}.sh", script_path)] {
                 if let Ok(data) = self.vfs.read_file(candidate) {
+                    // ELF binary — run via Linux syscall compat layer
+                    if data.len() >= 4 && data[0..4] == [0x7f, b'E', b'L', b'F'] {
+                        return self.exec_linux_binary(candidate, &data, args);
+                    }
                     if let Ok(text) = core::str::from_utf8(&data) {
+                        // #!builtin <handler> — dispatch to built-in handler
+                        if text.starts_with("#!builtin ") {
+                            let handler = text.lines().next().unwrap_or("")
+                                .trim_start_matches("#!builtin ").trim();
+                            return self.dispatch_builtin(handler, args);
+                        }
+                        // Otherwise execute as shell script
                         let text = String::from(text);
-                        // Execute as script (same as cmd_source)
                         for line in text.lines() {
                             let line = line.trim();
-                            if line.is_empty() || line.starts_with('#') {
-                                continue;
-                            }
+                            if line.is_empty() || line.starts_with('#') { continue; }
                             let expanded = self.expand_vars(line);
                             let expanded = expanded.trim();
                             if expanded.contains('|') {
@@ -2730,6 +3400,126 @@ impl Mosh {
             }
         }
         false
+    }
+
+    /// Execute a Linux ELF binary via the syscall compat layer.
+    fn exec_linux_binary(&mut self, path: &str, data: &[u8], args: &[&str]) -> bool {
+        use crate::linux::{LinuxContext, FdTable, set_context, linux_syscall_dispatch,
+                           linux_trampoline};
+        use core::sync::atomic::AtomicBool;
+
+        let t0 = self.tick;
+
+        // Read raw entry point from ELF header for debugging
+        let _raw_entry = if data.len() >= 32 {
+            u64::from_le_bytes([
+                data[24], data[25], data[26], data[27],
+                data[28], data[29], data[30], data[31],
+            ]) as usize
+        } else { 0 };
+
+        // Allocate memory: code (8 MiB + 4 KiB for alignment) - uninitialized for speed
+        let mut code_mem = Vec::<u8>::with_capacity(8 * 1024 * 1024 + 4096);
+        unsafe { code_mem.set_len(8 * 1024 * 1024 + 4096); }
+        let raw_ptr = code_mem.as_ptr() as usize;
+        let memory_base = (raw_ptr + 4095) & !4095;
+
+        let image = match mophere_l0::linux_loader::load_linux_elf(data, memory_base) {
+            Ok(img) => img,
+            Err(e) => {
+                self.tty.write_line(&format!("{}: {}", path, e));
+                return true;
+            }
+        };
+        let t1 = self.tick;
+
+        let mut stack_mem = Vec::<u8>::with_capacity(65536);
+        stack_mem.resize(65536, 0);
+        let stack_top = stack_mem.as_ptr() as usize + stack_mem.len();
+
+        let mut mmap_mem = Vec::<u8>::with_capacity(16 * 1024 * 1024);
+        mmap_mem.resize(16 * 1024 * 1024, 0);
+        let mmap_base = mmap_mem.as_ptr() as usize;
+
+        // Build argv and envp
+        let argv_bytes: Vec<&[u8]> = core::iter::once(path.as_bytes())
+            .chain(args.iter().map(|a| a.as_bytes()))
+            .collect();
+        let session = &self.sessions[self.active_tty];
+        let env_strings: Vec<String> = session.env.iter()
+            .map(|(k, v)| format!("{}={}", k, v))
+            .collect();
+        let envp_bytes: Vec<&[u8]> = env_strings.iter()
+            .map(|s| s.as_bytes()).collect();
+
+        let rsp = unsafe {
+            mophere_l0::linux_loader::build_stack(
+                stack_top, &image, &argv_bytes, &envp_bytes,
+            )
+        };
+
+        // Create LinuxContext
+        let mut ctx = LinuxContext {
+            vfs: &mut self.vfs as *mut _,
+            tty: &self.tty as *const _ as *mut _,
+            fd_table: FdTable::new(),
+            brk_base: image.brk_base,
+            brk_current: image.brk_base,
+            cwd: session.cwd.clone(),
+            exit_code: 0,
+            exited: AtomicBool::new(false),
+            mmap_next: mmap_base,
+            uid: session.uid,
+            gid: session.gid,
+            pid: 1000,
+            return_rsp: 0,
+        };
+
+        // Register syscall handler and context
+        set_context(&mut ctx);
+        mophere_l0::cpu::set_syscall_handler(linux_syscall_dispatch);
+
+        // Switch to ring3 page tables, jump to entry, then restore
+        let exit_code = unsafe {
+            let old_cr3 = mophere_l0::paging::switch_to_ring3_pages();
+            let code = linux_trampoline(rsp as u64, image.elf.entry_point as u64,
+                                        &mut ctx.return_rsp as *mut u64);
+            mophere_l0::paging::restore_pages(old_cr3);
+            code
+        };
+        let t2 = self.tick;
+
+        // Keep allocations alive until binary exits
+        drop(mmap_mem);
+        drop(stack_mem);
+        drop(code_mem);
+
+        if exit_code != 0 {
+            self.tty.write_line(&format!("{}: exited with code {}", path, exit_code));
+        }
+        true
+    }
+
+    /// Dispatch a #!builtin handler by name
+    fn dispatch_builtin(&mut self, handler: &str, args: &[&str]) -> bool {
+        match handler {
+            "vi" => { self.cmd_vi(args); true }
+            "grep" => { self.cmd_grep(args); true }
+            "head" => { self.cmd_head(args); true }
+            "tail" => { self.cmd_tail(args); true }
+            "wc" => { self.cmd_wc(args); true }
+            "neofetch" => { self.cmd_neofetch(); true }
+            "ping" => { self.cmd_ping(args); true }
+            "nslookup" => { self.cmd_nslookup(args); true }
+            "wget" => { self.cmd_wget(args); true }
+            "hostname" => { self.cmd_hostname(args); true }
+            "basename" => { self.cmd_basename(args); true }
+            "dirname" => { self.cmd_dirname(args); true }
+            _ => {
+                self.tty.write_line(&format!("builtin '{}' not implemented", handler));
+                true
+            }
+        }
     }
 
     /// Resolve a path relative to cwd

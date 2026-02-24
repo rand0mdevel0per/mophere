@@ -115,9 +115,10 @@ impl FsDriver {
 
         if let Some(name) = best_provider_name {
             let rel_path = if best_mount_path == "/" {
-                path.to_string()
+                path.strip_prefix('/').unwrap_or(path).to_string()
             } else if path.starts_with(best_mount_path) {
-                path[best_mount_path.len()..].to_string()
+                let stripped = &path[best_mount_path.len()..];
+                stripped.strip_prefix('/').unwrap_or(stripped).to_string()
             } else {
                 path.to_string()
             };
